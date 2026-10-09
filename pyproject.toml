@@ -1,0 +1,33 @@
+[project]
+name = "chaos-pendulum"
+version = "0.1.0"
+description = "Interactive real-time double pendulum: fading trails, butterfly effect, and a chaos fractal map."
+readme = "README.md"
+authors = [
+    { name = "MatinFadavi0", email = "mtn.f1384@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.4.6",
+    "pygame-ce>=2.5.8",
+]
+
+[project.scripts]
+chaos-pendulum = "chaos_pendulum.__main__:main"
+chaos-map = "chaos_pendulum.chaos_map:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# Flat layout: the package lives at ./chaos_pendulum, not ./src/chaos_pendulum.
+module-root = ""
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
