@@ -12,55 +12,71 @@ tracker, either call ``App.post`` from any thread or are passed in as polled sou
 from __future__ import annotations
 
 import math
+import textwrap
 import time
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import numpy as np
 import pygame
 
-from chaos_pendulum import physics, render
+from chaos_pendulum import drawing, music, physics, render
 from chaos_pendulum.chaos_map import ChaosMap, save_png
-from chaos_pendulum.config import GRAVITY_PRESETS, HUD_COLOR, HUD_DIM_COLOR, SPEED_PRESETS, Config
+from chaos_pendulum.config import GRAVITY_PRESETS, HUD_COLOR, HUD_DIM_COLOR, MUSIC_COLOR, SPEED_PRESETS, WARN_COLOR, Config
 from chaos_pendulum.events import Action, Event, EventQueue, Grab, InputSource, Move, Release, SpawnButterfly
+from chaos_pendulum.music import MusicFrame, MusicInput, SystemAudio
+from chaos_pendulum.nowplaying import NowPlaying, Track
 
 
 class Mode(Enum):
     SINGLE = auto()
     BUTTERFLY = auto()
     MAP = auto()
+    DRAW = auto()
 
 
 class PygameInput:
     """Translates pygame mouse/keyboard events into app events."""
 
-    KEYS = {
-        pygame.K_SPACE: Action.PAUSE,
-        pygame.K_r: Action.RESET,
-        pygame.K_t: Action.TOGGLE_TRAIL,
-        pygame.K_PLUS: Action.FASTER,
-        pygame.K_EQUALS: Action.FASTER,
-        pygame.K_KP_PLUS: Action.FASTER,
-        pygame.K_MINUS: Action.SLOWER,
-        pygame.K_KP_MINUS: Action.SLOWER,
-        pygame.K_g: Action.NEXT_GRAVITY,
-        pygame.K_s: Action.SCREENSHOT,
-        pygame.K_h: Action.TOGGLE_HUD,
-        pygame.K_b: Action.TOGGLE_BUTTERFLY,
-        pygame.K_m: Action.TOGGLE_MAP,
-        pygame.K_1: Action.SINGLE,
-        pygame.K_ESCAPE: Action.QUIT,
-    }
+    # (key typed, physical key, action). Keys go by what the layout types, so they follow
+    # the labels on Latin layouts (AZERTY, Dvorak, …). On layouts for other scripts the
+    # letters type something else (with Persian, the B key types "ذ"), so then the key's
+    # position on a US keyboard decides instead.
+    BINDINGS = (
+        (pygame.K_SPACE, pygame.KSCAN_SPACE, Action.PAUSE),
+        (pygame.K_r, pygame.KSCAN_R, Action.RESET),
+        (pygame.K_t, pygame.KSCAN_T, Action.TOGGLE_TRAIL),
+        (pygame.K_PLUS, None, Action.FASTER),
+        (pygame.K_EQUALS, pygame.KSCAN_EQUALS, Action.FASTER),
+        (pygame.K_KP_PLUS, pygame.KSCAN_KP_PLUS, Action.FASTER),
+        (pygame.K_MINUS, pygame.KSCAN_MINUS, Action.SLOWER),
+        (pygame.K_KP_MINUS, pygame.KSCAN_KP_MINUS, Action.SLOWER),
+        (pygame.K_g, pygame.KSCAN_G, Action.NEXT_GRAVITY),
+        (pygame.K_s, pygame.KSCAN_S, Action.SCREENSHOT),
+        (pygame.K_h, pygame.KSCAN_H, Action.TOGGLE_HUD),
+        (pygame.K_b, pygame.KSCAN_B, Action.TOGGLE_BUTTERFLY),
+        (pygame.K_m, pygame.KSCAN_M, Action.TOGGLE_MAP),
+        (pygame.K_1, pygame.KSCAN_1, Action.SINGLE),
+        (pygame.K_a, pygame.KSCAN_A, Action.TOGGLE_MUSIC),
+        (pygame.K_d, pygame.KSCAN_D, Action.TOGGLE_DRAW),
+        (pygame.K_ESCAPE, pygame.KSCAN_ESCAPE, Action.QUIT),
+    )
+    KEYS = {key: action for key, _, action in BINDINGS}
+    SCANCODES = {scancode: action for _, scancode, action in BINDINGS if scancode is not None}
 
     def translate(self, ev: pygame.event.Event, size: tuple[int, int]) -> list[Event]:
         w, h = size
         if ev.type == pygame.QUIT:
             return [Action.QUIT]
-        if ev.type == pygame.KEYDOWN and ev.key in self.KEYS:
-            return [self.KEYS[ev.key]]
+        if ev.type == pygame.KEYDOWN:
+            action = self.KEYS.get(ev.key)
+            if action is None and ev.key >= 0x80:  # typed a non-ASCII letter: go by position
+                action = self.SCANCODES.get(ev.scancode)
+            return [action] if action is not None else []
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             return [Grab(ev.pos[0] / w, ev.pos[1] / h)]
         if ev.type == pygame.MOUSEMOTION:
@@ -84,6 +100,8 @@ class Drag:
 class App:
     FLING_WINDOW = 0.08  # seconds of drag history used to estimate release velocity
     MAP_FRAME_BUDGET = 0.02  # seconds of chaos-map computation per frame
+    PEN_SPEED = 360.0  # pixels per second the drawing machine's pen moves at speed ×1
+    DRAW_SIZE = 1.8  # title width, in pendulum reaches
 
     def __init__(self, config: Config | None = None, sources: Iterable[InputSource] = ()) -> None:
         self.cfg = config or Config()
@@ -120,6 +138,26 @@ class App:
         self.toast: tuple[str, float] | None = None
         self.screenshot_pending = False
 
+        # Music mode: off until toggled. Tests swap the factories for fakes.
+        self.music_factory: Callable[[], MusicInput] = lambda: SystemAudio(self.cfg.music_source)
+        self.nowplaying_factory: Callable[[], NowPlaying] = NowPlaying
+        self.music: MusicInput | None = None
+        self.music_frame = MusicFrame()
+        self.fx = render.MusicFX()
+
+        # Drawing machine: a chain of spinning arms writes the title of the song playing.
+        self.nowplaying: NowPlaying | None = None  # started the first time draw mode opens
+        self.machine: drawing.Machine | None = None
+        self.machine_renderer = render.DrawingRenderer()
+        self.drawn_track: Track | None = None  # whose title is drawn; None = placeholder
+        # A title takes a moment to turn into arms: done off the main loop so the animation
+        # doesn't stall when the song changes.
+        self.builder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="drawings")
+        self.building: tuple[Track, Future] | None = None
+        self.draw_span: tuple[int, int] | None = None  # ink the pen laid down this frame
+        self.pen: complex | None = None  # pen position on screen
+        self.mode_before_draw = Mode.SINGLE
+
         self.wall_time = 0.0  # real seconds since start
         self.anim_time = 0.0  # simulated seconds, also advances while dragging
         self.accumulator = 0.0
@@ -134,6 +172,11 @@ class App:
     def run(self) -> None:
         while self.running:
             self.frame(self.clock.tick(self.cfg.fps) / 1000.0)
+        if self.music is not None:
+            self._toggle_music()
+        if self.nowplaying is not None:
+            self.nowplaying.stop()
+        self.builder.shutdown(wait=False, cancel_futures=True)
         pygame.quit()
 
     def frame(self, frame_dt: float) -> None:
@@ -206,6 +249,13 @@ class App:
             case Action.SINGLE:
                 if self.mode is not Mode.SINGLE:
                     self._set_single(self.state[:, self.ref])
+            case Action.TOGGLE_MUSIC:
+                self._toggle_music()
+            case Action.TOGGLE_DRAW:
+                if self.mode is Mode.DRAW:
+                    self.mode = self.mode_before_draw
+                else:
+                    self._enter_draw()
             case Action.QUIT:
                 self.running = False
 
@@ -259,6 +309,8 @@ class App:
             self._set_single(physics.make_state(*self._random_angles()))
         elif self.mode is Mode.BUTTERFLY:
             self._spawn_butterfly(self.n)
+        elif self.mode is Mode.DRAW:
+            self.machine.show(self.machine.drawing)  # draw it again
         else:
             self._start_map()
 
@@ -286,6 +338,8 @@ class App:
 
     def _grab(self, x: float, y: float) -> None:
         sx, sy = self._to_pixels(x, y)
+        if self.mode is Mode.DRAW:
+            return
         if self.mode is Mode.MAP:
             rect = render.map_rect(self.screen.get_size())
             if rect.collidepoint(sx, sy):
@@ -349,9 +403,19 @@ class App:
 
     def update(self, frame_dt: float) -> None:
         self.wall_time += frame_dt
+        if self.music is not None:
+            self.music_frame = self.music.take()
         if self.mode is Mode.MAP:
             self._update_map()
             return
+        if self.mode is Mode.DRAW:
+            self._update_draw(frame_dt)
+            return
+        self._advance(frame_dt)
+        if self.music is not None:
+            self._update_fx(frame_dt)
+
+    def _advance(self, frame_dt: float) -> None:
         if self.paused and self.drag is None:
             return
 
@@ -366,6 +430,8 @@ class App:
             return
         if self.paused:
             return
+        if self.music is not None:
+            self.state = music.drive(self.state, self.params, self.music_frame, frame_dt * speed, self.rng)
 
         dt = self.cfg.dt
         self.accumulator += frame_dt * speed
@@ -384,7 +450,7 @@ class App:
         s = state[:, 0]
         _, _, x2, y2 = physics.positions(s, self.params)
         vx, vy = physics.tip_velocity(s, self.params)
-        self.trail.push(float(x2), float(y2), math.hypot(vx, vy), t)
+        self.trail.push(float(x2), float(y2), math.hypot(vx, vy), t, self.fx.hue)
 
     def render_state(self) -> np.ndarray:
         """State interpolated between physics steps, for smooth motion at any speed."""
@@ -412,21 +478,30 @@ class App:
         screen.blit(self.background, (0, 0))
         if self.mode is Mode.MAP:
             self.map_renderer.draw(screen, self.chaos_map, self.font, self._map_status())
+        elif self.mode is Mode.DRAW:
+            self._draw_machine()
         else:
             state = self.render_state()
             grabbed = self.drag.bob if self.drag else None
+            fx = self.fx
+            gain = 1.0
+            if self.music is not None:
+                fx.draw(screen, self.view)
+                gain = 0.8 + 0.4 * fx.bass + 0.3 * fx.flash
             if self.mode is Mode.SINGLE:
                 s = state[:, 0]
                 vx, vy = physics.tip_velocity(s, self.params)
                 speed = math.hypot(vx, vy)
-                rgb = render.hsv_to_rgb(render.speed_hue(speed, self.params), 0.75, 1.0) * 255
+                rgb = render.hsv_to_rgb(render.speed_hue(speed, self.params) + fx.hue, 0.75, 1.0) * 255
                 tip_color = tuple(int(c) for c in rgb)
                 if self.show_trail:
                     _, _, x2, y2 = physics.positions(s, self.params)
-                    self.trail.draw(screen, self.view, self.params, self.anim_time, head=(float(x2), float(y2), speed))
-                render.draw_pendulum(screen, self.view, s, self.params, tip_color, grabbed)
+                    head = (float(x2), float(y2), speed, fx.hue)
+                    self.trail.draw(screen, self.view, self.params, self.anim_time, head=head, gain=gain)
+                tip_scale = 1.0 + 0.3 * fx.bass + 0.35 * fx.flash
+                render.draw_pendulum(screen, self.view, s, self.params, tip_color, grabbed, tip_scale)
             else:
-                self.swarm.draw(screen, self.view, state, self.params, self.colors)
+                self.swarm.draw(screen, self.view, state, self.params, self.colors, gain)
                 if grabbed is not None:
                     x1, y1, x2, y2 = physics.positions(state[:, self.ref], self.params)
                     center = self.view.to_screen(*((x1, y1) if grabbed == 1 else (x2, y2)))
@@ -441,30 +516,53 @@ class App:
         fps = self.clock.get_fps()
         speed = SPEED_PRESETS[self.speed_index]
         g_name = GRAVITY_PRESETS[self.gravity_index][0] if self.gravity_index >= 0 else "custom"
+        swinging = self.mode in (Mode.SINGLE, Mode.BUTTERFLY)
+        if self.mode is Mode.DRAW:
+            count = f"   {drawing.ARMS} arms"
+        else:
+            count = f"   N = {self.n}" if swinging else ""
         lines = [
-            (f"FPS {fps:5.1f}   {self.mode.name.lower()}" + (f"   N = {self.n}" if self.mode is not Mode.MAP else ""), HUD_COLOR),
+            (f"FPS {fps:5.1f}   {self.mode.name.lower()}{count}", HUD_COLOR),
             (f"speed ×{speed:g}   g = {self.params.g:g} m/s² ({g_name})   dt = 1/{round(1 / self.cfg.dt)} s", HUD_COLOR),
         ]
-        if self.mode is not Mode.MAP:
+        if self.mode is Mode.DRAW:  # gravity and dt don't apply to the arms
+            lines[1] = (f"speed ×{speed:g}", HUD_COLOR)
+        if swinging:
             energies = physics.energy(self.state, self.params)
             text = f"energy {energies[self.ref]:+9.4f} J"
-            if self.drag is None:  # drift is meaningless while a hand is adding energy
+            if self.music is not None:
+                text += "   driven by the music"
+            elif self.drag is None:  # drift is meaningless while a hand is adding energy
                 drift = (energies - self.energy0) / physics.energy_scale(self.params)
                 label = "drift" if self.n == 1 else "max drift"
                 text += f"   {label} {float(np.max(np.abs(drift))) * 100:.5f} %"
             lines.append((text, HUD_COLOR))
+        if self.music is not None:
+            lines.append(self._music_status())
+        if self.mode is Mode.DRAW:
+            lines.append(self._drawing_status())
         flags = [name for name, on in (("PAUSED", self.paused), ("DRAGGING", self.drag is not None)) if on]
         if flags:
-            lines.append(("  ".join(flags), (255, 200, 120)))
+            lines.append(("  ".join(flags), WARN_COLOR))
         render.draw_panel(self.screen, self.font, lines, (12, 12))
 
         w, h = self.screen.get_size()
         if self.mode is Mode.MAP:
             help_text = "click map: launch that pendulum   M back   R recompute   G gravity   S screenshot   H hud   Esc quit"
+        elif self.mode is Mode.DRAW:
+            help_text = (
+                "drawing machine   D back   A music   R redraw   Space pause   +/- speed   "
+                "S screenshot   H hud   Esc quit"
+            )
+        elif self.music is not None:
+            help_text = (
+                "music mode   A off   D draw   B butterfly   R reset   +/- speed   drag bobs   "
+                "S screenshot   H hud   Esc quit"
+            )
         else:
             help_text = (
                 "drag bobs   Space pause   R reset   T trail   +/- speed   G gravity   "
-                "B butterfly   M map   S screenshot   H hud   Esc quit"
+                "B butterfly   M map   A music   D draw   S screenshot   H hud   Esc quit"
             )
         render.blit_text(self.screen, self.font, help_text, (w / 2, h - 12), HUD_DIM_COLOR, anchor="midbottom")
 
@@ -496,6 +594,108 @@ class App:
                     outcome = "no flip yet" if not cmap.done else f"no flip within {cmap.t_max:g} s"
                 lines.append(f"θ₁ = {theta1:+.3f}  θ₂ = {theta2:+.3f}  →  {outcome}")
         return lines
+
+    # ------------------------------------------------------------------ music
+
+    def _toggle_music(self) -> None:
+        if self.music is None:
+            self.music = self.music_factory()
+            self.music.start()
+            self._show_toast("music mode on: play something!")
+        else:
+            self.music.stop()
+            self.music = None
+            self.music_frame = MusicFrame()
+            self.fx.reset()
+            self.energy0 = physics.energy(self.state, self.params)
+            self._show_toast("music mode off")
+
+    def _update_fx(self, frame_dt: float) -> None:
+        s = self.render_state()[:, self.ref]
+        _, _, x2, y2 = physics.positions(s, self.params)
+        vx, vy = physics.tip_velocity(s, self.params)
+        moving = 0.0 if self.paused and self.drag is None else SPEED_PRESETS[self.speed_index]
+        px_per_s = self.view.scale * moving
+        tip = self.view.to_screen(float(x2), float(y2))
+        self.fx.update(self.music_frame, frame_dt, tip, (float(vx) * px_per_s, -float(vy) * px_per_s), self.view.pivot)
+
+    def _music_status(self) -> tuple[str, tuple]:
+        if getattr(self.music, "error", False):
+            return f"♪ {self.music.status}", WARN_COLOR
+        f = self.music_frame
+        meter = "█" * round(8 * f.level) + "·" * (8 - round(8 * f.level))
+        bass = "█" * round(4 * f.bass) + "·" * (4 - round(4 * f.bass))
+        tempo = f"{f.bpm:3.0f} bpm" if f.bpm else "  … bpm"
+        return f"♪ {self.music.status}   level {meter}  bass {bass}  {tempo}", MUSIC_COLOR
+
+    # ------------------------------------------------------------------ drawing machine
+
+    def _enter_draw(self) -> None:
+        self.drag = None
+        self.mode_before_draw = self.mode
+        self.mode = Mode.DRAW
+        if self.nowplaying is None:
+            self.nowplaying = self.nowplaying_factory()
+            self.nowplaying.start()
+        if self.machine is None:
+            self.drawn_track = self.nowplaying.track
+            self.machine = drawing.Machine(self._title_drawing(self.drawn_track))
+
+    def _title_drawing(self, track: Track | None) -> drawing.FourierDrawing:
+        """The song title, with the artist smaller underneath, as something the arms can draw."""
+        lines = [("play a song", 1.0)]
+        if track is not None:  # at most two lines each, so long names don't shrink everything
+            title = textwrap.wrap(track.title, 14, max_lines=2, placeholder="…") or [track.title]
+            artist = textwrap.wrap(track.artist, 20, max_lines=2, placeholder="…")
+            lines = [(line, 1.0) for line in title] + [(line, 0.55) for line in artist]
+        try:
+            return drawing.FourierDrawing.from_lines(render.text_lines(lines), self.DRAW_SIZE)
+        except ValueError:  # nothing drawable (e.g. glyphs the font lacks)
+            return drawing.FourierDrawing.from_lines(render.text_lines([("♪", 1.0)]), self.DRAW_SIZE)
+
+    def _update_draw(self, frame_dt: float) -> None:
+        machine = self.machine
+        track = self.nowplaying.track
+        pending = self.building[0] if self.building else self.drawn_track
+        if track is not None and track != pending:  # a new song: build its title in the background
+            self.building = (track, self.builder.submit(self._title_drawing, track))
+        if self.building is not None and self.building[1].done():
+            track, title = self.building[0], self.building[1].result()
+            self.building = None
+            machine.show(title)
+            self.drawn_track = track
+            self._show_toast(f"drawing: {track}")
+
+        cycles = 0.0
+        if not self.paused:
+            rate = self.PEN_SPEED / (machine.drawing.length * self.view.reach) * SPEED_PRESETS[self.speed_index]
+            if self.music is not None:  # louder is faster, and the pen dashes on each beat
+                rate *= 0.6 + 0.9 * self.music_frame.level + 1.5 * self.fx.flash
+            cycles = frame_dt * rate
+        self.draw_span = machine.advance(cycles, 0.0 if self.paused else frame_dt)
+
+        tip = complex(*self.view.pivot) + drawing.arms(machine.coefficients, machine.t)[-1] * self.view.reach
+        velocity = (tip - self.pen) / frame_dt if self.pen is not None and frame_dt > 0 else 0j
+        self.pen = tip
+        if self.music is not None:
+            self.fx.update(self.music_frame, frame_dt, (tip.real, tip.imag), (velocity.real, velocity.imag), self.view.pivot)
+
+    def _draw_machine(self) -> None:
+        fx = self.fx
+        if self.music is not None:
+            fx.draw(self.screen, self.view)
+            hue, pulse = fx.hue, min(1.0, fx.bass + fx.flash)
+        else:  # without music, the ink runs through the colours as the drawing goes on
+            hue, pulse = 0.55 + 0.5 * self.machine.progress, 0.0
+        color = tuple(int(c) for c in render.hsv_to_rgb(hue, 0.7, 1.0) * 255)
+        self.machine_renderer.draw(self.screen, self.view, self.machine, self.draw_span, color, pulse)
+
+    def _drawing_status(self) -> tuple[str, tuple]:
+        track = self.drawn_track
+        if track is None:
+            return f"✎ {self.nowplaying.status or 'waiting for a song'}", HUD_DIM_COLOR
+        name = str(track) if len(str(track)) <= 60 else str(track)[:59] + "…"
+        return f"✎ {name} · {self.machine.progress:.0%}", MUSIC_COLOR
 
     # ------------------------------------------------------------------ misc
 

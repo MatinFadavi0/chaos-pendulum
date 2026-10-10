@@ -13,7 +13,7 @@ from chaos_pendulum.physics import Params
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     defaults = Config()
     p = argparse.ArgumentParser(prog="chaos_pendulum", description="Interactive double pendulum chaos visualizer.")
-    p.add_argument("--mode", choices=["single", "butterfly", "map"], default="single", help="starting mode")
+    p.add_argument("--mode", choices=["single", "butterfly", "map", "draw"], default="single", help="starting mode")
     p.add_argument("-n", "--butterfly-n", type=int, default=defaults.butterfly_n, help="pendulums in butterfly mode")
     p.add_argument("--epsilon", type=float, default=defaults.butterfly_epsilon, help="butterfly θ1 step between neighbours (rad)")
     p.add_argument("--size", type=parse_resolution, default=(defaults.width, defaults.height), help="window WxH")
@@ -25,6 +25,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--l2", type=float, default=defaults.params.L2)
     p.add_argument("--map-res", type=parse_resolution, default=defaults.map_resolution, help="chaos map N or WxH")
     p.add_argument("--map-t-max", type=float, default=defaults.map_t_max, help="chaos map time cap (s)")
+    p.add_argument("--music", action="store_true", help="start in music mode (react to what the laptop plays)")
+    p.add_argument("--music-source", default=None, help="PulseAudio/PipeWire source for music mode (default: speaker monitor)")
     p.add_argument("--seed", type=int, default=None, help="random seed for resets")
     return p.parse_args(argv)
 
@@ -40,6 +42,7 @@ def main(argv: list[str] | None = None) -> None:
         butterfly_epsilon=args.epsilon,
         map_resolution=args.map_res,
         map_t_max=args.map_t_max,
+        music_source=args.music_source,
         seed=args.seed,
     )
 
@@ -50,6 +53,10 @@ def main(argv: list[str] | None = None) -> None:
         app.post(SpawnButterfly())
     elif args.mode == "map":
         app.post(Action.TOGGLE_MAP)
+    elif args.mode == "draw":
+        app.post(Action.TOGGLE_DRAW)
+    if args.music:
+        app.post(Action.TOGGLE_MUSIC)
     app.run()
 
 

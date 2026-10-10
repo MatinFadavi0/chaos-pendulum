@@ -24,6 +24,8 @@ BOB1_COLOR = (235, 238, 245)
 PIVOT_COLOR = (150, 155, 170)
 HUD_COLOR = (190, 196, 210)
 HUD_DIM_COLOR = (110, 116, 132)
+MUSIC_COLOR = (150, 225, 255)
+WARN_COLOR = (255, 200, 120)
 
 
 @dataclass
@@ -55,6 +57,9 @@ class Config:
     map_resolution: tuple[int, int] = (300, 300)
     map_dt: float = 0.01
     map_t_max: float = 30.0
+
+    # Music mode: PulseAudio/PipeWire source to listen to; None = whatever the speakers play.
+    music_source: str | None = None
 
     seed: int | None = None
     screenshot_dir: str = "screenshots"

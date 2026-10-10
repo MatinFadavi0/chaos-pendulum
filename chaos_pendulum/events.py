@@ -57,6 +57,8 @@ class Action(Enum):
     TOGGLE_HUD = auto()
     TOGGLE_BUTTERFLY = auto()
     TOGGLE_MAP = auto()
+    TOGGLE_MUSIC = auto()
+    TOGGLE_DRAW = auto()
     SINGLE = auto()
     QUIT = auto()
 

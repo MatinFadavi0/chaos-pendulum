@@ -9,10 +9,12 @@ os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 import numpy as np
 import pytest
 
-from chaos_pendulum import physics
+from chaos_pendulum import music, physics
 from chaos_pendulum.app import App, Mode
 from chaos_pendulum.config import Config
 from chaos_pendulum.events import Action, Grab, Move, Release, SpawnButterfly
+from chaos_pendulum.music import BANDS, MusicFrame
+from chaos_pendulum.nowplaying import Track
 
 
 @pytest.fixture
@@ -136,3 +138,118 @@ def test_chaos_map_mode_completes_saves_and_launches_on_click(app):
     assert app.mode is Mode.SINGLE
     assert app.state[0, 0] == pytest.approx(np.pi / 2, abs=0.05)
     assert app.state[2, 0] == pytest.approx(np.pi / 2, abs=0.05)
+
+
+class FakeMusic:
+    """A loud song with a beat every half second, instead of recording the speakers."""
+
+    status = "listening via fake"
+
+    def __init__(self):
+        self.started = self.stopped = False
+        self.frames = 0
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+
+    def take(self):
+        self.frames += 1
+        beat = 1.0 if self.frames % 30 == 0 else 0.0
+        return MusicFrame(level=1.0, bass=0.8, spectrum=np.full(BANDS, 0.6), beat=beat, bpm=120.0)
+
+
+class FakeNowPlaying:
+    status = ""
+
+    def __init__(self):
+        self.track = Track("Test Song", "The Pendulums", "org.mpris.MediaPlayer2.test")
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+def test_music_mode_drives_the_pendulum_and_draws_effects(app):
+    fake = FakeMusic()
+    app.music_factory = lambda: fake
+    app._set_single(physics.make_state(0.2, 0.2))  # start nearly at rest
+    app.post(Action.TOGGLE_MUSIC)
+    run(app, 1 / 60)
+    assert fake.started and app.music is fake
+
+    for _ in range(14):  # 7 s with a beat every 0.5 s; screenshot partway to see it on screen
+        run(app, 0.5)
+        assert app.fx.shocks and len(app.fx.sparks)
+    app.post(Action.SCREENSHOT)
+    run(app, 1 / 60)
+    assert music.normalized_energy(app.state[:, 0], app.params) > 1.0  # pumped up to wild flips
+    assert any(point[4] != 0.0 for point in app.trail.points)  # trail tinted by the beat hues
+
+    app.post(SpawnButterfly(100))
+    run(app, 1.0)
+    assert app.mode is Mode.BUTTERFLY and np.all(np.isfinite(app.state))
+
+    app.post(Action.TOGGLE_MUSIC)
+    run(app, 1 / 60)
+    assert fake.stopped and app.music is None and app.fx.hue == 0.0
+    assert len(os.listdir(app.cfg.screenshot_dir)) == 1
+
+
+def test_drawing_machine_writes_the_song_title(app):
+    from chaos_pendulum import drawing
+
+    app.nowplaying_factory = FakeNowPlaying
+    app.post(Action.TOGGLE_DRAW)
+    run(app, 1 / 60)
+    assert app.mode is Mode.DRAW and app.drawn_track.title == "Test Song"
+    machine = app.machine
+    assert machine.phase == "draw" and len(machine.coefficients) == drawing.ARMS
+
+    run(app, 3.0)
+    assert 0.1 < machine.progress < 1.0
+    # The pen is the end of the chain of arms, and it sits on the drawing's curve.
+    pen = drawing.arms(machine.coefficients, machine.t)[-1]
+    assert np.min(np.abs(machine.drawing.curve - pen)) < 1e-3
+
+    app.post(Action.SCREENSHOT)
+    app.music_factory = FakeMusic  # music speeds the pen up and adds the beat effects
+    app.post(Action.TOGGLE_MUSIC)
+    run(app, 15.0)
+    assert machine.generation >= 1  # finished, held, and started drawing it again
+    assert app.fx.shocks or len(app.fx.sparks)
+
+    import dataclasses
+
+    old = machine.drawing
+    app.nowplaying.track = dataclasses.replace(app.nowplaying.track, title="Next Song")
+    for _ in range(120):  # its drawings are built in the background
+        run(app, 1 / 60)
+        if machine.drawing is not old:
+            break
+    assert machine.phase == "morph" and app.drawn_track.title == "Next Song"  # a new song morphs the arms
+    run(app, 2.0)
+    assert machine.phase == "draw" and machine.drawing.curve[0] == pytest.approx(drawing.arms(machine.coefficients, machine.start)[-1])
+
+    app.post(Action.TOGGLE_DRAW)
+    run(app, 1 / 60)
+    assert app.mode is Mode.SINGLE
+    assert len(os.listdir(app.cfg.screenshot_dir)) == 1
+
+
+def test_shortcuts_work_on_non_latin_keyboard_layouts(app):
+    import pygame
+
+    def press(key, scancode):
+        return app.pygame_input.translate(pygame.event.Event(pygame.KEYDOWN, key=key, scancode=scancode, mod=0), (800, 600))
+
+    # Persian layout: the B key types "ذ"; it still means butterfly.
+    assert press(ord("ذ"), pygame.KSCAN_B) == [Action.TOGGLE_BUTTERFLY]
+    assert press(ord("۱"), pygame.KSCAN_1) == [Action.SINGLE]  # Persian digit one
+    # Latin layouts go by the label: on AZERTY the key in the US "A" spot types "q", which is unbound.
+    assert press(pygame.K_q, pygame.KSCAN_A) == []
+    assert press(pygame.K_a, pygame.KSCAN_Q) == [Action.TOGGLE_MUSIC]
