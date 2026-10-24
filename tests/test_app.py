@@ -13,7 +13,7 @@ from chaos_pendulum import music, physics
 from chaos_pendulum.app import App, Mode
 from chaos_pendulum.config import Config
 from chaos_pendulum.events import Action, Grab, Move, Release, SpawnButterfly
-from chaos_pendulum.music import BANDS, MusicFrame
+from chaos_pendulum.music import MusicFrame
 from chaos_pendulum.nowplaying import Track
 
 
@@ -158,7 +158,8 @@ class FakeMusic:
     def take(self):
         self.frames += 1
         beat = 1.0 if self.frames % 30 == 0 else 0.0
-        return MusicFrame(level=1.0, bass=0.8, spectrum=np.full(BANDS, 0.6), beat=beat, bpm=120.0)
+        hihat = 0.6 if self.frames % 15 == 5 else 0.0  # twice as often, off the beat
+        return MusicFrame(level=1.0, bass=0.8, mid=0.5, treble=0.3, beat=beat, bpm=120.0, hits=(beat, 0.0, hihat))
 
 
 class FakeNowPlaying:
@@ -184,7 +185,7 @@ def test_music_mode_drives_the_pendulum_and_draws_effects(app):
 
     for _ in range(14):  # 7 s with a beat every 0.5 s; screenshot partway to see it on screen
         run(app, 0.5)
-        assert app.fx.shocks and len(app.fx.sparks)
+        assert len(app.fx.sparks)
     app.post(Action.SCREENSHOT)
     run(app, 1 / 60)
     assert music.normalized_energy(app.state[:, 0], app.params) > 1.0  # pumped up to wild flips
@@ -221,7 +222,7 @@ def test_drawing_machine_writes_the_song_title(app):
     app.post(Action.TOGGLE_MUSIC)
     run(app, 15.0)
     assert machine.generation >= 1  # finished, held, and started drawing it again
-    assert app.fx.shocks or len(app.fx.sparks)
+    assert len(app.fx.sparks)
 
     import dataclasses
 
@@ -253,3 +254,30 @@ def test_shortcuts_work_on_non_latin_keyboard_layouts(app):
     # Latin layouts go by the label: on AZERTY the key in the US "A" spot types "q", which is unbound.
     assert press(pygame.K_q, pygame.KSCAN_A) == []
     assert press(pygame.K_a, pygame.KSCAN_Q) == [Action.TOGGLE_MUSIC]
+
+
+def test_pendulum_band_plays_each_part_on_its_own_pendulum(app):
+    from chaos_pendulum import music
+    from chaos_pendulum.band import VOICES
+
+    app.music_factory = FakeMusic
+    app.post(Action.TOGGLE_BAND)  # also turns music on
+    run(app, 1 / 60)
+    assert app.mode is Mode.BAND and app.music is not None
+    # Side by side, one shared scale: the bass pendulum hangs longest, the treble one shortest.
+    reaches = [view.reach for view in app.band_views]
+    assert reaches[0] > reaches[1] > reaches[2]
+    assert app.band_views[0].pivot[0] < app.band_views[1].pivot[0] < app.band_views[2].pivot[0]
+
+    run(app, 12.0)
+    e = music.normalized_energy(app.band.state, app.band.params)
+    assert e[0] > e[2] > music.QUIET_ENERGY  # loud bass: wildest; quieter treble: calmer, but moving
+    assert all(len(trail.points) > 100 for trail in app.band_trails)
+    assert len(app.fx.sparks)
+    app.post(Action.SCREENSHOT)
+    run(app, 1 / 60)
+
+    app.post(Action.TOGGLE_BAND)
+    run(app, 1 / 60)
+    assert app.mode is Mode.SINGLE and len(VOICES) == 3
+    assert len(os.listdir(app.cfg.screenshot_dir)) == 1

@@ -10,7 +10,7 @@ import pygame
 
 from chaos_pendulum import config, drawing, physics
 from chaos_pendulum.chaos_map import ChaosMap, flip_time_colors
-from chaos_pendulum.music import BANDS, MusicFrame
+from chaos_pendulum.music import MusicFrame
 from chaos_pendulum.physics import Params
 
 
@@ -42,15 +42,19 @@ class View:
 
     def resize(self, size: tuple[int, int], params: Params) -> None:
         w, h = size
-        self.size = size
         reach_px = 0.4 * min(w, h)
-        self.reach = reach_px
-        self.scale = reach_px / (params.L1 + params.L2)
-        self.pivot = (w / 2.0, 0.45 * h)
-        self.bob_radius = max(4.0, 0.034 * reach_px)
+        self.place(size, (w / 2.0, 0.45 * h), reach_px / (params.L1 + params.L2), params.L1 + params.L2)
+
+    def place(self, size: tuple[int, int], pivot, scale: float, length: float, bob_radius: float | None = None) -> None:
+        """Hang a pendulum ``length`` metres long (both arms) at ``pivot``, ``scale`` px per metre."""
+        self.size = size
+        self.pivot = pivot
+        self.scale = scale
+        self.reach = length * scale
+        self.bob_radius = bob_radius or max(4.0, 0.034 * self.reach)
         # Square around the pivot that contains every reachable bob, used for offscreen layers.
-        half = math.ceil(reach_px + self.bob_radius + 4)
-        self.box = pygame.Rect(round(self.pivot[0]) - half, round(self.pivot[1]) - half, 2 * half, 2 * half)
+        half = math.ceil(self.reach + 1.3 * self.bob_radius + 4)
+        self.box = pygame.Rect(round(pivot[0]) - half, round(pivot[1]) - half, 2 * half, 2 * half)
 
     def to_screen(self, x, y):
         return self.pivot[0] + x * self.scale, self.pivot[1] - y * self.scale
@@ -89,14 +93,17 @@ class Trail:
     def push(self, x: float, y: float, speed: float, t: float, hue: float = 0.0) -> None:
         self.points.append((x, y, speed, t, hue))
 
-    def draw(self, target: pygame.Surface, view: View, params: Params, now: float, head=None, gain: float = 1.0) -> None:
-        """Draw the trail; ``head`` = ``(x, y, speed, hue)`` extends it to the bob as rendered."""
+    def draw(
+        self, target: pygame.Surface, view: View, params: Params, now: float, head=None, gain: float = 1.0, hue: float | None = None
+    ) -> None:
+        """Draw the trail; ``head`` = ``(x, y, speed, hue)`` extends it to the bob as rendered.
+        A ``hue`` paints it all in that colour instead of colouring it by speed."""
         while self.points and self.points[0][3] < now - self.seconds:
             self.points.popleft()
         pts = list(self.points)
         if head is not None:
-            x, y, speed, hue = head
-            pts.append((x, y, speed, now, hue))
+            x, y, speed, head_hue = head
+            pts.append((x, y, speed, now, head_hue))
         if len(pts) < 2:
             return
 
@@ -111,7 +118,8 @@ class Trail:
         xy = np.stack([sx - box.x, sy - box.y], axis=1).tolist()
         fade = np.clip(1.0 - (now - data[:, 3]) / self.seconds, 0.0, 1.0) ** 1.6
         value = np.minimum(fade * gain, 1.0)
-        rgb = hsv_to_rgb(speed_hue(data[:, 2], params) + data[:, 4], 0.85, value) * 255.0
+        hues = speed_hue(data[:, 2], params) + data[:, 4] if hue is None else np.full(len(data), hue)
+        rgb = hsv_to_rgb(hues, 0.85, value) * 255.0
         colors = rgb.astype(np.int32).tolist()
         aaline = pygame.draw.aaline
         for i in range(len(xy) - 1):
@@ -256,13 +264,10 @@ class SwarmRenderer:
 class MusicFX:
     """Music-mode decorations, drawn under the pendulum on one glowing layer.
 
-    A spectrum halo around the pendulum's reach (bass at the bottom, treble at the top,
-    mirrored left/right), a bass glow behind the pivot, and on every beat a shockwave from
-    the pivot, another from the tip, and a burst of sparks thrown off the tip. ``hue``
-    drifts with the music and jumps on each beat; the app tints the trail and tip with it.
+    A bass glow behind the pivot, and on every beat a burst of sparks thrown off the tip. ``hue`` drifts with the music and jumps on each beat; the app tints the trail
+    and tip with it.
     """
 
-    SHOCK_LIFE = 0.9  # seconds
     MAX_SPARKS = 800
 
     def __init__(self, rng: np.random.Generator | None = None) -> None:
@@ -276,31 +281,21 @@ class MusicFX:
         self.level = 0.0
         self.bass = 0.0
         self.flash = 0.0  # jumps to the beat strength on a beat, then fades
-        self.spectrum = np.zeros(BANDS)
-        self.caps = np.zeros(BANDS)  # slowly falling peak markers
-        self.shocks: list[list[float]] = []  # [x, y, age, hue, strength, speed]
         self.sparks = np.zeros((0, 7))  # rows: x, y, vx, vy, age, life, hue
 
-    def update(self, frame: MusicFrame, dt: float, tip, tip_velocity, pivot) -> None:
-        """Advance ``dt`` real seconds. ``tip`` and ``pivot`` are screen points, ``tip_velocity`` px/s."""
+    def update(self, frame: MusicFrame, dt: float, tip=None, tip_velocity=(0.0, 0.0)) -> None:
+        """Advance ``dt`` real seconds. On a beat, ``tip`` (a screen point, moving at
+        ``tip_velocity`` px/s) throws off a burst of sparks."""
         self.level = frame.level
         self.bass = frame.bass
-        self.spectrum = np.maximum(frame.spectrum, self.spectrum * math.exp(-dt / 0.12))
-        self.caps = np.maximum(self.spectrum, self.caps - 0.35 * dt)
         self.flash *= math.exp(-dt / 0.2)
         self.hue = (self.hue + dt * (0.01 + 0.04 * frame.level)) % 1.0
 
-        if frame.beat > 0:
+        if frame.beat > 0 and tip is not None:
             strength = frame.beat
             self.hue = (self.hue + 0.05 + 0.1 * strength) % 1.0
             self.flash = max(self.flash, strength)
-            self.shocks.append([*pivot, 0.0, self.hue, strength, 900.0])
-            self.shocks.append([*tip, 0.0, self.hue + 0.08, strength, 450.0])
-            self._burst(tip, tip_velocity, strength)
-
-        for shock in self.shocks:
-            shock[2] += dt
-        self.shocks = [s for s in self.shocks if s[2] < self.SHOCK_LIFE]
+            self.hit(tip, tip_velocity, strength, self.hue)
 
         sparks = self.sparks
         if len(sparks):
@@ -311,7 +306,8 @@ class MusicFX:
             sparks[:, 0:2] += sparks[:, 2:4] * dt
             self.sparks = sparks
 
-    def _burst(self, tip, tip_velocity, strength: float) -> None:
+    def hit(self, tip, tip_velocity, strength: float, hue: float) -> None:
+        """A burst of sparks thrown off ``tip``, in ``hue``."""
         n = int(20 + 50 * strength)
         angle = self.rng.uniform(0.0, 2.0 * math.pi, n)
         speed = self.rng.uniform(120.0, 520.0, n) * (0.5 + 0.5 * strength)
@@ -321,18 +317,18 @@ class MusicFX:
         new[:, 3] = 0.35 * tip_velocity[1] + speed * np.sin(angle)
         new[:, 4] = 0.0
         new[:, 5] = self.rng.uniform(0.35, 0.95, n)
-        new[:, 6] = self.hue + self.rng.uniform(-0.06, 0.06, n)
+        new[:, 6] = hue + self.rng.uniform(-0.06, 0.06, n)
         self.sparks = np.concatenate([self.sparks, new])[-self.MAX_SPARKS :]
 
-    def draw(self, surface: pygame.Surface, view: View) -> None:
+    def draw(self, surface: pygame.Surface, view: View | None) -> None:
+        """Draw the sparks, and the bass glow behind ``view``'s pivot if given."""
         size = surface.get_size()
         if self._layer is None or self._layer.get_size() != size:
             self._layer = pygame.Surface(size)
         layer = self._layer
         layer.fill((0, 0, 0))
-        self._draw_glow(surface, view)
-        self._draw_halo(layer, view)
-        self._draw_shocks(layer)
+        if view is not None:
+            self._draw_glow(surface, view)
         self._draw_sparks(layer)
         bloom(layer, surface, (0, 0))
         bloom(layer, surface, (0, 0), factor=12)  # a second, wider glow
@@ -353,43 +349,6 @@ class MusicFX:
         glow = self._glow.copy()
         glow.fill(tuple(int(c) for c in tint), special_flags=pygame.BLEND_MULT)
         surface.blit(glow, glow.get_rect(center=(round(view.pivot[0]), round(view.pivot[1]))), special_flags=pygame.BLEND_ADD)
-
-    def _draw_halo(self, layer: pygame.Surface, view: View) -> None:
-        """The spectrum as a ring of bars just outside the pendulum's reach, growing inwards."""
-        cx, cy = view.pivot
-        radius = view.reach + 1.6 * view.bob_radius + 6.0
-        depth = 0.17 * view.reach
-        n = BANDS
-        phi = math.pi * (np.arange(n) + 0.5) / n  # 0 = straight down, π = straight up
-        half = 0.3 * math.pi / n  # angular half-width of a bar
-        length = depth * self.spectrum**1.4
-        inner = radius - np.maximum(0.8 * length, 2.0)
-        outer = radius + 0.2 * length
-        cap = radius - 0.8 * depth * self.caps**1.4 - 5.0
-        hues = self.hue + 0.45 * np.arange(n) / n
-        value = (0.15 + 0.6 * self.spectrum) * (0.5 + 0.5 * self.level)
-        colors = (hsv_to_rgb(hues, 0.8, value) * 255.0).astype(int).tolist()
-        cap_colors = (hsv_to_rgb(hues, 0.35, 0.7 * self.caps) * 255.0).astype(int).tolist()
-
-        ring = hsv_to_rgb(self.hue, 0.6, 0.15 + 0.35 * self.bass) * 255.0
-        pygame.draw.aacircle(layer, tuple(int(c) for c in ring), (cx, cy), radius, 1)
-        for side in (-1.0, 1.0):
-            for i in range(n):
-                a, b = phi[i] - half, phi[i] + half
-                sa, ca, sb, cb = side * math.sin(a), math.cos(a), side * math.sin(b), math.cos(b)
-                ri, ro = inner[i], outer[i]
-                quad = ((cx + ri * sa, cy + ri * ca), (cx + ro * sa, cy + ro * ca), (cx + ro * sb, cy + ro * cb), (cx + ri * sb, cy + ri * cb))
-                pygame.draw.polygon(layer, colors[i], quad)
-                if self.caps[i] > 0.05:
-                    s, c = side * math.sin(phi[i]), math.cos(phi[i])
-                    pygame.draw.aacircle(layer, cap_colors[i], (cx + cap[i] * s, cy + cap[i] * c), 1.6)
-
-    def _draw_shocks(self, layer: pygame.Surface) -> None:
-        for x, y, age, hue, strength, speed in self.shocks:
-            t = age / self.SHOCK_LIFE
-            radius = 6.0 + speed * age * (1.0 - 0.45 * t)  # decelerating
-            color = hsv_to_rgb(hue, 0.55, (1.0 - t) ** 2 * strength) * 255.0
-            pygame.draw.aacircle(layer, tuple(int(c) for c in color), (x, y), radius, 1 + round(3 * (1.0 - t)))
 
     def _draw_sparks(self, layer: pygame.Surface) -> None:
         sparks = self.sparks

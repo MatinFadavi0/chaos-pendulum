@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from chaos_pendulum import music, physics
-from chaos_pendulum.music import BANDS, RATE, Analyzer, MusicFrame
+from chaos_pendulum.music import RATE, Analyzer, MusicFrame
 from chaos_pendulum.physics import Params
 
 FRAME = RATE // 60  # samples per app frame
@@ -33,8 +33,8 @@ def listen(analyzer: Analyzer, samples: np.ndarray) -> list[tuple[float, MusicFr
 def test_silence_is_silent():
     frames = listen(Analyzer(), np.zeros(3 * RATE, np.float32))
     _, last = frames[-1]
-    assert last.level == 0 and last.bass == 0 and not last.spectrum.any() and last.bpm is None
-    assert all(f.beat == 0 for _, f in frames)
+    assert last.level == 0 and last.bass == 0 and last.bpm is None
+    assert all(f.beat == 0 and not any(f.hits) for _, f in frames)
 
 
 def test_finds_every_kick_and_the_tempo():
@@ -50,17 +50,32 @@ def test_finds_every_kick_and_the_tempo():
     assert frames[-1][1].level > 0.5
 
 
-def test_bands_and_spectrum_follow_pitch():
+def test_bands_follow_pitch():
     t = np.arange(2 * RATE) / RATE
     low = listen(Analyzer(), (0.5 * np.sin(2 * np.pi * 60.0 * t)).astype(np.float32))[-1][1]
     high = listen(Analyzer(), (0.5 * np.sin(2 * np.pi * 6000.0 * t)).astype(np.float32))[-1][1]
     assert low.bass > 0.9 and low.treble < 0.1
     assert high.treble > 0.9 and high.bass < 0.1
 
-    tone = listen(Analyzer(), (0.5 * np.sin(2 * np.pi * 1000.0 * t)).astype(np.float32))[-1][1]
-    edges = np.geomspace(50.0, 14000.0, BANDS + 1)
-    band = int(np.argmax(tone.spectrum))
-    assert edges[band] * 0.85 < 1000.0 < edges[band + 1] * 1.15
+
+def test_hits_land_in_their_own_band():
+    """Kicks on the beat, hi-hats on the off-beats: each shows up in its own band."""
+    samples, kicks = kick_track(10.0, bpm=120.0)
+    rng = np.random.default_rng(1)
+    hats = kicks + 0.25
+    for start in hats[hats < 9.9]:
+        i = int(start * RATE)
+        n = int(0.05 * RATE)
+        noise = np.diff(rng.standard_normal(n + 1))  # differenced noise: mostly treble
+        samples[i : i + n] += (0.3 * noise * np.exp(-np.arange(n) / (0.01 * RATE))).astype(np.float32)
+    frames = listen(Analyzer(), samples)
+    bass_hits = np.array([t for t, f in frames if f.hits[0] > 0 and t > 2.0])
+    treble_hits = np.array([t for t, f in frames if f.hits[2] > 0 and t > 2.0])
+    assert all(f.beat == f.hits[0] for _, f in frames)
+    # Bass hits on the kicks, treble hits on the hats (each within a frame or so).
+    assert np.all(np.min(np.abs(bass_hits[:, None] - (kicks + 0.03)[None, :]), axis=1) < 0.05)
+    assert np.all(np.min(np.abs(treble_hits[:, None] - (hats + 0.03)[None, :]), axis=1) < 0.05)
+    assert len(treble_hits) >= 14
 
 
 def test_energy_follows_the_music():
