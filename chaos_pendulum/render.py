@@ -374,6 +374,77 @@ def text_lines(lines: list[tuple[str, float]]) -> list[tuple[np.ndarray, tuple[f
     return out
 
 
+class Portrait:
+    """A long exposure of one song: every tip's path while it played, never fading, so the
+    light builds up where the pendulums kept coming back. ``image`` makes it a picture.
+
+    Paths are summed per pixel in floating point (bilinear splats, so lines are smooth) and
+    only turned into colours at the end, with an exposure set from the brightest spots.
+    """
+
+    MAX_STEP = 150.0  # px; a longer jump between two points is a reset, not motion, so it isn't drawn
+
+    def __init__(self, size: tuple[int, int]) -> None:
+        self.clear(size)
+
+    def clear(self, size: tuple[int, int]) -> None:
+        w, h = size
+        self.size = size
+        self.light = np.zeros((h * w, 3), np.float32)
+        self.last: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # each pen's last point and colour
+        self.seconds = 0.0  # how long it has been exposed
+
+    def lift(self) -> None:
+        """Start every pen's next line afresh (after a reset), instead of joining it on."""
+        self.last.clear()
+
+    def add(self, pen: int, xy: np.ndarray, rgb: np.ndarray) -> None:
+        """Continue pen ``pen``'s path through screen points ``xy`` ``(n, 2)``, in colours ``rgb`` ``(n, 3)`` 0..1."""
+        if pen in self.last:
+            xy = np.vstack([self.last[pen][0], xy])
+            rgb = np.vstack([self.last[pen][1], rgb])
+        self.last[pen] = (xy[-1:], rgb[-1:])
+        if len(xy) < 2:
+            return
+        # Sample every segment about once per pixel.
+        lengths = np.hypot(*np.diff(xy, axis=0).T)
+        steps = np.where(lengths > self.MAX_STEP, 0, np.maximum(1, np.ceil(lengths))).astype(int)
+        segment = np.repeat(np.arange(len(lengths)), steps)
+        if segment.size == 0:
+            return
+        frac = (np.arange(segment.size) - np.repeat(np.cumsum(steps) - steps, steps)) / np.repeat(steps, steps)
+        points = xy[segment] + (xy[segment + 1] - xy[segment]) * frac[:, None]
+        colors = rgb[segment + 1]
+
+        w, h = self.size
+        x0 = np.floor(points[:, 0]).astype(int)
+        y0 = np.floor(points[:, 1]).astype(int)
+        fx = points[:, 0] - x0
+        fy = points[:, 1] - y0
+        for dx, dy, weight in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)), (0, 1, (1 - fx) * fy), (1, 1, fx * fy)):
+            x, y = x0 + dx, y0 + dy
+            inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+            np.add.at(self.light, y[inside] * w + x[inside], colors[inside] * weight[inside, None])
+
+    def image(self, title: str, subtitle: str) -> pygame.Surface:
+        """The exposure developed into a picture, with the song's name along the bottom."""
+        w, h = self.size
+        light = self.light.reshape(h, w, 3)
+        lit = light.max(axis=2)
+        lit = lit[lit > 0]
+        exposure = np.percentile(lit, 99) / 2.0 if lit.size else 1.0  # brightest 1 % → ~86 % white
+        rgb = (255.0 * (1.0 - np.exp(-light / exposure))).astype(np.uint8)
+        exposed = pygame.surfarray.make_surface(np.ascontiguousarray(rgb.transpose(1, 0, 2)))
+        picture = make_background(self.size)
+        bloom(exposed, picture, (0, 0))
+        picture.blit(exposed, (0, 0), special_flags=pygame.BLEND_ADD)
+        big = pygame.font.SysFont("dejavusans,freesans,sans", max(18, h // 26), bold=True)
+        small = pygame.font.SysFont("dejavusans,freesans,sans", max(12, h // 50))
+        blit_text(picture, big, title, (w / 2, h - h // 12), config.HUD_COLOR, anchor="midbottom")
+        blit_text(picture, small, subtitle, (w / 2, h - h // 12 + 6), config.HUD_DIM_COLOR, anchor="midtop")
+        return picture
+
+
 class DrawingRenderer:
     """Draws the drawing machine: glowing ink, and the chain of arms that lays it down.
 

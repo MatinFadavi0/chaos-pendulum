@@ -8,6 +8,7 @@ your computer.
 - **Chaos map**: a fractal of how long each starting position takes to flip over.
 - **Music**: listens to your speakers. Loud songs make it flip wildly, quiet ones calm it, beats kick it.
 - **Pendulum band**: three pendulums for the bass, mids and treble, each driven by its own part of the song.
+- **Song portraits**: in music mode, every song leaves a long-exposure picture of the paths it drew, saved to `screenshots/` when the song ends.
 - **Drawing machine**: a chain of 1201 spinning arms (a Fourier series) writes the title of the song that's playing.
 
 ## Run

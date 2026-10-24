@@ -104,6 +104,7 @@ class App:
     FLING_WINDOW = 0.08  # seconds of drag history used to estimate release velocity
     MAP_FRAME_BUDGET = 0.02  # seconds of chaos-map computation per frame
     PEN_SPEED = 360.0  # pixels per second the drawing machine's pen moves at speed ×1
+    PORTRAIT_MIN_SECONDS = 20.0  # shorter song portraits (quick toggles) aren't saved
     DRAW_SIZE = 1.8  # title width, in pendulum reaches
 
     def __init__(self, config: Config | None = None, sources: Iterable[InputSource] = ()) -> None:
@@ -167,6 +168,10 @@ class App:
         self.band_trails = [render.Trail(self.cfg.trail_seconds, self.cfg.dt) for _ in VOICES]
         self.band_flash = np.zeros(len(VOICES))  # 1 on a hit, then fades
         self.mode_before_band = Mode.SINGLE
+
+        # Song portrait: a long exposure of the tips' paths through one song, saved when it ends.
+        self.portrait = render.Portrait(self.screen.get_size())
+        self.portrait_key = None  # (song, mode, window size) it belongs to; None = not exposing
 
         self.wall_time = 0.0  # real seconds since start
         self.anim_time = 0.0  # simulated seconds, also advances while dragging
@@ -320,6 +325,7 @@ class App:
 
     def _reset(self) -> None:
         self.drag = None
+        self.portrait.lift()
         if self.mode is Mode.SINGLE:
             self._set_single(physics.make_state(*self._random_angles()))
         elif self.mode is Mode.BUTTERFLY:
@@ -424,6 +430,7 @@ class App:
         self.wall_time += frame_dt
         if self.music is not None:
             self.music_frame = self.music.take()
+            self._check_portrait()
         if self.mode is Mode.MAP:
             self._update_map()
             return
@@ -462,11 +469,22 @@ class App:
             steps = self.cfg.max_substeps_per_frame
             self.accumulator = steps * dt
         self.accumulator -= steps * dt
+        exposing = self.portrait_key is not None and self.mode is Mode.SINGLE
+        visited = []
         for k in range(steps):
             self.prev_state = self.state
             self.state = physics.rk4_step(self.state, dt, self.params)
             if record_trail:
                 self._push_trail(self.state, self.anim_time - (steps - 1 - k) * dt)
+            if exposing:
+                visited.append(self.state[:, 0])
+        if visited:
+            states = np.stack(visited, axis=1)
+            _, _, x2, y2 = physics.positions(states, self.params)
+            vx, vy = physics.tip_velocity(states, self.params)
+            hue = render.speed_hue(np.hypot(vx, vy), self.params) + self.fx.hue
+            self.portrait.add(0, np.stack(self.view.to_screen(x2, y2), axis=1), render.hsv_to_rgb(hue, 0.8, 1.0))
+            self.portrait.seconds += frame_dt
 
     def _push_trail(self, state: np.ndarray, t: float) -> None:
         s = state[:, 0]
@@ -632,8 +650,11 @@ class App:
         if self.music is None:
             self.music = self.music_factory()
             self.music.start()
+            self._watch_songs()
             self._show_toast("music mode on: play something!")
         else:
+            self._finish_portrait()
+            self.portrait_key = None
             self.music.stop()
             self.music = None
             self.music_frame = MusicFrame()
@@ -657,7 +678,45 @@ class App:
         meter = "█" * round(8 * f.level) + "·" * (8 - round(8 * f.level))
         bass = "█" * round(4 * f.bass) + "·" * (4 - round(4 * f.bass))
         tempo = f"{f.bpm:3.0f} bpm" if f.bpm else "  … bpm"
-        return f"♪ {self.music.status}   level {meter}  bass {bass}  {tempo}", MUSIC_COLOR
+        portrait = ""
+        if self.portrait_key is not None:
+            minutes, seconds = divmod(int(self.portrait.seconds), 60)
+            portrait = f"   portrait {minutes}:{seconds:02d}"
+        return f"♪ {self.music.status}   level {meter}  bass {bass}  {tempo}{portrait}", MUSIC_COLOR
+
+    def _watch_songs(self) -> None:
+        """Start asking music players what's playing, if nothing is asking yet."""
+        if self.nowplaying is None:
+            self.nowplaying = self.nowplaying_factory()
+            self.nowplaying.start()
+
+    # ------------------------------------------------------------------ song portrait
+
+    def _check_portrait(self) -> None:
+        """A new song, mode or window size ends the current portrait and starts the next."""
+        exposing = self.mode in (Mode.SINGLE, Mode.BAND)
+        key = (self.nowplaying.track, self.mode, self.screen.get_size()) if exposing else None
+        if key != self.portrait_key:
+            self._finish_portrait()
+            self.portrait.clear(self.screen.get_size())
+            self.portrait_key = key
+
+    def _finish_portrait(self) -> None:
+        """Save the portrait of the song that just ended, if it played long enough."""
+        if self.portrait_key is None or self.portrait.seconds < self.PORTRAIT_MIN_SECONDS:
+            return
+        track, mode = self.portrait_key[0], self.portrait_key[1]
+        title = track.title if track else "Untitled song"
+        minutes, seconds = divmod(int(self.portrait.seconds), 60)
+        subtitle = " · ".join(
+            part for part in (track.artist if track else "", f"{minutes}:{seconds:02d}", mode.name.lower(), time.strftime("%Y-%m-%d")) if part
+        )
+        slug = "".join(c if c.isalnum() else "_" for c in title.lower()).strip("_")[:40] or "song"
+        path = Path(self.cfg.screenshot_dir) / f"portrait_{slug}_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pygame.image.save(self.portrait.image(title, subtitle), str(path))
+        self.portrait.seconds = 0.0
+        self._show_toast(f"saved song portrait {path}")
 
     # ------------------------------------------------------------------ pendulum band
 
@@ -690,12 +749,20 @@ class App:
         self.anim_time += frame_dt * speed
         visited = self.band.advance(frame, frame_dt * speed, self.cfg.max_substeps_per_frame)
         p = self.band.params
+        tips = []
         for k, state in enumerate(visited):
             t = self.anim_time - (len(visited) - 1 - k) * self.cfg.dt
             _, _, x2, y2 = physics.positions(state, p)
             vx, vy = physics.tip_velocity(state, p)
+            tips.append((x2, y2))
             for i, trail in enumerate(self.band_trails):
                 trail.push(float(x2[i]), float(y2[i]), math.hypot(vx[i], vy[i]), t)
+        if tips and self.portrait_key is not None:
+            x2, y2 = np.array(tips).transpose(1, 2, 0)  # (pendulum, step)
+            for i, (view, voice) in enumerate(zip(self.band_views, VOICES)):
+                color = np.tile(render.hsv_to_rgb(voice.hue, 0.8, 1.0), (len(tips), 1))
+                self.portrait.add(i, np.stack(view.to_screen(x2[i], y2[i]), axis=1), color)
+            self.portrait.seconds += frame_dt
 
         # Each pendulum's own hits throw sparks off its tip, in its colour.
         state = self.band.render_state()
@@ -738,9 +805,7 @@ class App:
         self.drag = None
         self.mode_before_draw = self.mode
         self.mode = Mode.DRAW
-        if self.nowplaying is None:
-            self.nowplaying = self.nowplaying_factory()
-            self.nowplaying.start()
+        self._watch_songs()
         if self.machine is None:
             self.drawn_track = self.nowplaying.track
             self.machine = drawing.Machine(self._title_drawing(self.drawn_track))

@@ -281,3 +281,43 @@ def test_pendulum_band_plays_each_part_on_its_own_pendulum(app):
     run(app, 1 / 60)
     assert app.mode is Mode.SINGLE and len(VOICES) == 3
     assert len(os.listdir(app.cfg.screenshot_dir)) == 1
+
+
+def test_portrait_exposes_the_paths_and_develops_a_picture(app):
+    import pygame
+
+    from chaos_pendulum import render
+
+    portrait = render.Portrait((200, 100))
+    t = np.linspace(0, 2 * np.pi, 400)
+    circle = np.stack([100 + 30 * np.cos(t), 50 + 30 * np.sin(t)], axis=1)
+    for loop in range(3):  # going round again builds up the light
+        portrait.add(0, circle, np.tile([1.0, 0.2, 0.2], (len(t), 1)))
+    portrait.add(1, np.array([[10.0, 10.0], [190.0, 90.0]]), np.ones((2, 3)))  # a jump, not a line
+    light = portrait.light.reshape(100, 200, 3)
+    yy, xx = np.nonzero(light.sum(axis=2) > 0.5)
+    assert np.all(np.abs(np.hypot(xx - 100, yy - 50) - 30) < 2)  # only the circle is lit
+    assert light[:, :, 0].max() > 2 * light[:, :, 1].max()  # in its own colour
+
+    picture = portrait.image("Test Song", "The Pendulums")
+    assert picture.get_size() == (200, 100)
+    assert max(picture.get_at((130, 50))[:3]) > 150  # bright on the path
+
+
+def test_a_song_portrait_is_saved_when_the_song_changes(app):
+    import dataclasses
+
+    app.music_factory = FakeMusic
+    app.nowplaying_factory = FakeNowPlaying
+    app.post(Action.TOGGLE_BAND)
+    run(app, 22.0)
+    assert app.portrait.seconds > 20.0 and app.portrait.light.sum() > 0
+    app.nowplaying.track = dataclasses.replace(app.nowplaying.track, title="Next Song")
+    run(app, 1 / 60)
+    saved = os.listdir(app.cfg.screenshot_dir)
+    assert len(saved) == 1 and saved[0].startswith("portrait_test_song_")
+    assert app.portrait.seconds < 1.0  # the next song's portrait has begun
+
+    app.post(Action.TOGGLE_MUSIC)  # too short to keep
+    run(app, 1 / 60)
+    assert len(os.listdir(app.cfg.screenshot_dir)) == 1
