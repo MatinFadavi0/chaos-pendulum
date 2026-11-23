@@ -203,3 +203,24 @@ def test_ghost_starts_a_millionth_away_and_splits_off(app):
     app._set_single(physics.make_state(0.3, 0.4))  # calm motion: the ghost never leaves
     run(app, 10.0)
     assert app.ghost_split is None and app._ghost_gap() < 1e-3
+
+
+def test_l_switches_between_the_flip_and_lyapunov_maps(app):
+    from chaos_pendulum.chaos_map import ChaosMap, LyapunovMap
+
+    app.cfg.lyapunov_resolution = (24, 24)
+    app.cfg.lyapunov_t_max = 2.0
+    app.post(Action.TOGGLE_MAP)
+    run(app, 1 / 60)
+    assert isinstance(app.chaos_map, ChaosMap)
+    app.post(Action.SWITCH_MAP)
+    for _ in range(600):
+        run(app, 1 / 60)
+        if app.chaos_map.done:
+            break
+    assert isinstance(app.chaos_map, LyapunovMap) and app.chaos_map.done
+    assert app.map_saved_to is not None and app.map_saved_to.name.startswith("lyapunov_map_24x24")
+    assert any("λ ≈" in line for line in app._map_status()) or app.pointer is None
+    app.post(Action.SWITCH_MAP)
+    run(app, 1 / 60)
+    assert isinstance(app.chaos_map, ChaosMap)

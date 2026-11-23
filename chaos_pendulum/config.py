@@ -56,5 +56,10 @@ class Config:
     map_dt: float = 0.01
     map_t_max: float = 30.0
 
+    # Lyapunov map: twice the simulation per pixel (each pendulum has a nudged copy), so smaller.
+    lyapunov_resolution: tuple[int, int] = (200, 200)
+    lyapunov_dt: float = 0.02
+    lyapunov_t_max: float = 15.0
+
     seed: int | None = None
     screenshot_dir: str = "screenshots"

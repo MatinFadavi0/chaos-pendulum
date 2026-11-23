@@ -13,7 +13,7 @@ from chaos_pendulum.physics import Params
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     defaults = Config()
     p = argparse.ArgumentParser(prog="chaos_pendulum", description="Interactive double pendulum chaos visualizer.")
-    p.add_argument("--mode", choices=["single", "butterfly", "map", "chain"], default="single", help="starting mode")
+    p.add_argument("--mode", choices=["single", "butterfly", "map", "lyapunov", "chain"], default="single", help="starting mode")
     p.add_argument("-n", "--butterfly-n", type=int, default=defaults.butterfly_n, help="pendulums in butterfly mode")
     p.add_argument("--epsilon", type=float, default=defaults.butterfly_epsilon, help="butterfly θ1 step between neighbours (rad)")
     p.add_argument("--size", type=parse_resolution, default=(defaults.width, defaults.height), help="window WxH")
@@ -49,7 +49,8 @@ def main(argv: list[str] | None = None) -> None:
     app = App(config)
     if args.mode == "butterfly":
         app.post(SpawnButterfly())
-    elif args.mode == "map":
+    elif args.mode in ("map", "lyapunov"):
+        app.lyapunov = args.mode == "lyapunov"
         app.post(Action.TOGGLE_MAP)
     elif args.mode == "chain":
         app.chain_links = max(2, min(args.links, app.MAX_LINKS))

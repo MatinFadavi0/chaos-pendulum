@@ -24,7 +24,7 @@ import pygame
 
 from chaos_pendulum import analysis, config, physics, render
 from chaos_pendulum.chain import Chain
-from chaos_pendulum.chaos_map import ChaosMap, save_png
+from chaos_pendulum.chaos_map import ChaosMap, LyapunovMap, save_png
 from chaos_pendulum.config import GRAVITY_PRESETS, HUD_COLOR, HUD_DIM_COLOR, SPEED_PRESETS, Config
 from chaos_pendulum.events import Action, Event, EventQueue, Grab, InputSource, Move, Release, SpawnButterfly
 
@@ -61,6 +61,7 @@ class PygameInput:
         (pygame.K_p, pygame.KSCAN_P, Action.TOGGLE_PLOTS),
         (pygame.K_c, pygame.KSCAN_C, Action.CLEAR_PLOT),
         (pygame.K_o, pygame.KSCAN_O, Action.TOGGLE_GHOST),
+        (pygame.K_l, pygame.KSCAN_L, Action.SWITCH_MAP),
         (pygame.K_n, pygame.KSCAN_N, Action.TOGGLE_CHAIN),
         (pygame.K_RIGHTBRACKET, pygame.KSCAN_RIGHTBRACKET, Action.MORE_LINKS),
         (pygame.K_LEFTBRACKET, pygame.KSCAN_LEFTBRACKET, Action.FEWER_LINKS),
@@ -131,7 +132,8 @@ class App:
         self.mode = Mode.SINGLE
         self.drag: Drag | None = None
         self.pointer: tuple[float, float] | None = None  # last known pointer, normalized
-        self.chaos_map: ChaosMap | None = None
+        self.chaos_map: ChaosMap | LyapunovMap | None = None
+        self.lyapunov = False  # which map: flip times, or Lyapunov exponents
         self.map_saved_to: Path | None = None
         self.mode_before_map = Mode.SINGLE
         self.toast: tuple[str, float] | None = None
@@ -237,6 +239,9 @@ class App:
                 self.show_plots = not self.show_plots
             case Action.TOGGLE_GHOST:
                 self.show_ghost = not self.show_ghost
+            case Action.SWITCH_MAP if self.mode is Mode.MAP:
+                self.lyapunov = not self.lyapunov
+                self._start_map()
             case Action.TOGGLE_CHAIN:
                 if self.mode is Mode.CHAIN:
                     self.mode = self.mode_before_chain
@@ -333,14 +338,20 @@ class App:
         self.drag = None
         self.mode_before_map = self.mode
         self.mode = Mode.MAP
-        w, h = self.cfg.map_resolution
-        stale = self.chaos_map is None or self.chaos_map.params != self.params
+        w, h = self.cfg.lyapunov_resolution if self.lyapunov else self.cfg.map_resolution
+        kind = LyapunovMap if self.lyapunov else ChaosMap
+        stale = not isinstance(self.chaos_map, kind) or self.chaos_map.params != self.params
         if stale or (self.chaos_map.width, self.chaos_map.height) != (w, h):
             self._start_map()
 
     def _start_map(self) -> None:
-        w, h = self.cfg.map_resolution
-        self.chaos_map = ChaosMap(w, h, self.params, dt=self.cfg.map_dt, t_max=self.cfg.map_t_max)
+        cfg = self.cfg
+        if self.lyapunov:
+            w, h = cfg.lyapunov_resolution
+            self.chaos_map = LyapunovMap(w, h, self.params, dt=cfg.lyapunov_dt, t_max=cfg.lyapunov_t_max)
+        else:
+            w, h = cfg.map_resolution
+            self.chaos_map = ChaosMap(w, h, self.params, dt=cfg.map_dt, t_max=cfg.map_t_max)
         self.map_saved_to = None
         self.map_started = time.perf_counter()
         self.map_elapsed = 0.0
@@ -483,9 +494,8 @@ class App:
         if cmap.done:
             self.map_elapsed = time.perf_counter() - self.map_started
             stamp = time.strftime("%Y%m%d_%H%M%S")
-            path = Path(self.cfg.screenshot_dir) / f"{cmap.name.replace(' ', '_')}_{cmap.width}x{cmap.height}_{stamp}.png"
-            self.map_saved_to = save_png(cmap.image, path)
-            self._show_toast(f"saved {self.map_saved_to}")
+            path = Path(self.cfg.screenshot_dir) / f"{cmap.name.lower().replace(' ', '_')}_{cmap.width}x{cmap.height}_{stamp}.png"
+            self.map_saved_to = save_png(cmap.image, path)  # the status line under the map says so
 
     # ------------------------------------------------------------------ drawing
 
@@ -556,7 +566,8 @@ class App:
 
         w, h = self.screen.get_size()
         if self.mode is Mode.MAP:
-            help_text = "click map: launch that pendulum   M back   R recompute   G gravity   S screenshot   H hud   Esc quit"
+            other = "flip-time" if self.lyapunov else "Lyapunov"
+            help_text = f"click: launch that pendulum   L {other} map   M back   R recompute   G gravity   S screenshot   Esc quit"
         elif self.mode is Mode.CHAIN:
             help_text = "[ ] links   N back   Space pause   R restart   T trail   +/- speed   G gravity   S screenshot   H hud   Esc quit"
         else:

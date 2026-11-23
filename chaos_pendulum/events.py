@@ -61,6 +61,7 @@ class Action(Enum):
     TOGGLE_PLOTS = auto()
     CLEAR_PLOT = auto()
     TOGGLE_GHOST = auto()
+    SWITCH_MAP = auto()
     TOGGLE_CHAIN = auto()
     MORE_LINKS = auto()
     FEWER_LINKS = auto()
