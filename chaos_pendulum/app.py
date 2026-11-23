@@ -37,30 +37,39 @@ class Mode(Enum):
 class PygameInput:
     """Translates pygame mouse/keyboard events into app events."""
 
-    KEYS = {
-        pygame.K_SPACE: Action.PAUSE,
-        pygame.K_r: Action.RESET,
-        pygame.K_t: Action.TOGGLE_TRAIL,
-        pygame.K_PLUS: Action.FASTER,
-        pygame.K_EQUALS: Action.FASTER,
-        pygame.K_KP_PLUS: Action.FASTER,
-        pygame.K_MINUS: Action.SLOWER,
-        pygame.K_KP_MINUS: Action.SLOWER,
-        pygame.K_g: Action.NEXT_GRAVITY,
-        pygame.K_s: Action.SCREENSHOT,
-        pygame.K_h: Action.TOGGLE_HUD,
-        pygame.K_b: Action.TOGGLE_BUTTERFLY,
-        pygame.K_m: Action.TOGGLE_MAP,
-        pygame.K_1: Action.SINGLE,
-        pygame.K_ESCAPE: Action.QUIT,
-    }
+    # (key typed, physical key, action). Keys go by what the layout types, so they follow
+    # the labels on Latin layouts (AZERTY, Dvorak, …). On layouts for other scripts the
+    # letters type something else (with Persian, the B key types "ذ"), so then the key's
+    # position on a US keyboard decides instead.
+    BINDINGS = (
+        (pygame.K_SPACE, pygame.KSCAN_SPACE, Action.PAUSE),
+        (pygame.K_r, pygame.KSCAN_R, Action.RESET),
+        (pygame.K_t, pygame.KSCAN_T, Action.TOGGLE_TRAIL),
+        (pygame.K_PLUS, None, Action.FASTER),
+        (pygame.K_EQUALS, pygame.KSCAN_EQUALS, Action.FASTER),
+        (pygame.K_KP_PLUS, pygame.KSCAN_KP_PLUS, Action.FASTER),
+        (pygame.K_MINUS, pygame.KSCAN_MINUS, Action.SLOWER),
+        (pygame.K_KP_MINUS, pygame.KSCAN_KP_MINUS, Action.SLOWER),
+        (pygame.K_g, pygame.KSCAN_G, Action.NEXT_GRAVITY),
+        (pygame.K_s, pygame.KSCAN_S, Action.SCREENSHOT),
+        (pygame.K_h, pygame.KSCAN_H, Action.TOGGLE_HUD),
+        (pygame.K_b, pygame.KSCAN_B, Action.TOGGLE_BUTTERFLY),
+        (pygame.K_m, pygame.KSCAN_M, Action.TOGGLE_MAP),
+        (pygame.K_1, pygame.KSCAN_1, Action.SINGLE),
+        (pygame.K_ESCAPE, pygame.KSCAN_ESCAPE, Action.QUIT),
+    )
+    KEYS = {key: action for key, _, action in BINDINGS}
+    SCANCODES = {scancode: action for _, scancode, action in BINDINGS if scancode is not None}
 
     def translate(self, ev: pygame.event.Event, size: tuple[int, int]) -> list[Event]:
         w, h = size
         if ev.type == pygame.QUIT:
             return [Action.QUIT]
-        if ev.type == pygame.KEYDOWN and ev.key in self.KEYS:
-            return [self.KEYS[ev.key]]
+        if ev.type == pygame.KEYDOWN:
+            action = self.KEYS.get(ev.key)
+            if action is None and ev.key >= 0x80:  # typed a non-ASCII letter: go by position
+                action = self.SCANCODES.get(ev.scancode)
+            return [action] if action is not None else []
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             return [Grab(ev.pos[0] / w, ev.pos[1] / h)]
         if ev.type == pygame.MOUSEMOTION:

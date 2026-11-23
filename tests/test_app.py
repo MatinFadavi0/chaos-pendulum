@@ -136,3 +136,18 @@ def test_chaos_map_mode_completes_saves_and_launches_on_click(app):
     assert app.mode is Mode.SINGLE
     assert app.state[0, 0] == pytest.approx(np.pi / 2, abs=0.05)
     assert app.state[2, 0] == pytest.approx(np.pi / 2, abs=0.05)
+
+
+def test_shortcuts_work_on_non_latin_keyboard_layouts(app):
+    import pygame
+
+    def press(key, scancode):
+        return app.pygame_input.translate(pygame.event.Event(pygame.KEYDOWN, key=key, scancode=scancode, mod=0), (800, 600))
+
+    # Persian layout: the B key types "ذ"; it still means butterfly.
+    assert press(ord("ذ"), pygame.KSCAN_B) == [Action.TOGGLE_BUTTERFLY]
+    assert press(ord("۱"), pygame.KSCAN_1) == [Action.SINGLE]  # Persian digit one
+    # Latin layouts go by the label: on AZERTY the key in the US "M" spot types ",", which is unbound.
+    assert press(pygame.K_COMMA, pygame.KSCAN_M) == []
+    assert press(pygame.K_m, pygame.KSCAN_SEMICOLON) == [Action.TOGGLE_MAP]
+
