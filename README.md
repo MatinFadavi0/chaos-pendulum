@@ -1,5 +1,7 @@
 # Chaos Pendulum
 
+[![tests](https://github.com/MatinFadavi0/chaos-pendulum/actions/workflows/tests.yml/badge.svg)](https://github.com/MatinFadavi0/chaos-pendulum/actions/workflows/tests.yml)
+
 A real-time double pendulum that shows chaos theory, and measures it.
 
 - **Single**: one pendulum with a glowing trail. Grab a bob and fling it. A **phase-space plot**
