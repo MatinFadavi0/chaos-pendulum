@@ -12,74 +12,55 @@ tracker, either call ``App.post`` from any thread or are passed in as polled sou
 from __future__ import annotations
 
 import math
-import textwrap
 import time
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Iterable
 
 import numpy as np
 import pygame
 
-from chaos_pendulum import drawing, music, physics, render
-from chaos_pendulum.band import VOICES, Band
+from chaos_pendulum import physics, render
 from chaos_pendulum.chaos_map import ChaosMap, save_png
-from chaos_pendulum.config import GRAVITY_PRESETS, HUD_COLOR, HUD_DIM_COLOR, MUSIC_COLOR, SPEED_PRESETS, WARN_COLOR, Config
+from chaos_pendulum.config import GRAVITY_PRESETS, HUD_COLOR, HUD_DIM_COLOR, SPEED_PRESETS, Config
 from chaos_pendulum.events import Action, Event, EventQueue, Grab, InputSource, Move, Release, SpawnButterfly
-from chaos_pendulum.music import MusicFrame, MusicInput, SystemAudio
-from chaos_pendulum.nowplaying import NowPlaying, Track
 
 
 class Mode(Enum):
     SINGLE = auto()
     BUTTERFLY = auto()
     MAP = auto()
-    DRAW = auto()
-    BAND = auto()
 
 
 class PygameInput:
     """Translates pygame mouse/keyboard events into app events."""
 
-    # (key typed, physical key, action). Keys go by what the layout types, so they follow
-    # the labels on Latin layouts (AZERTY, Dvorak, …). On layouts for other scripts the
-    # letters type something else (with Persian, the B key types "ذ"), so then the key's
-    # position on a US keyboard decides instead.
-    BINDINGS = (
-        (pygame.K_SPACE, pygame.KSCAN_SPACE, Action.PAUSE),
-        (pygame.K_r, pygame.KSCAN_R, Action.RESET),
-        (pygame.K_t, pygame.KSCAN_T, Action.TOGGLE_TRAIL),
-        (pygame.K_PLUS, None, Action.FASTER),
-        (pygame.K_EQUALS, pygame.KSCAN_EQUALS, Action.FASTER),
-        (pygame.K_KP_PLUS, pygame.KSCAN_KP_PLUS, Action.FASTER),
-        (pygame.K_MINUS, pygame.KSCAN_MINUS, Action.SLOWER),
-        (pygame.K_KP_MINUS, pygame.KSCAN_KP_MINUS, Action.SLOWER),
-        (pygame.K_g, pygame.KSCAN_G, Action.NEXT_GRAVITY),
-        (pygame.K_s, pygame.KSCAN_S, Action.SCREENSHOT),
-        (pygame.K_h, pygame.KSCAN_H, Action.TOGGLE_HUD),
-        (pygame.K_b, pygame.KSCAN_B, Action.TOGGLE_BUTTERFLY),
-        (pygame.K_m, pygame.KSCAN_M, Action.TOGGLE_MAP),
-        (pygame.K_1, pygame.KSCAN_1, Action.SINGLE),
-        (pygame.K_a, pygame.KSCAN_A, Action.TOGGLE_MUSIC),
-        (pygame.K_d, pygame.KSCAN_D, Action.TOGGLE_DRAW),
-        (pygame.K_p, pygame.KSCAN_P, Action.TOGGLE_BAND),
-        (pygame.K_ESCAPE, pygame.KSCAN_ESCAPE, Action.QUIT),
-    )
-    KEYS = {key: action for key, _, action in BINDINGS}
-    SCANCODES = {scancode: action for _, scancode, action in BINDINGS if scancode is not None}
+    KEYS = {
+        pygame.K_SPACE: Action.PAUSE,
+        pygame.K_r: Action.RESET,
+        pygame.K_t: Action.TOGGLE_TRAIL,
+        pygame.K_PLUS: Action.FASTER,
+        pygame.K_EQUALS: Action.FASTER,
+        pygame.K_KP_PLUS: Action.FASTER,
+        pygame.K_MINUS: Action.SLOWER,
+        pygame.K_KP_MINUS: Action.SLOWER,
+        pygame.K_g: Action.NEXT_GRAVITY,
+        pygame.K_s: Action.SCREENSHOT,
+        pygame.K_h: Action.TOGGLE_HUD,
+        pygame.K_b: Action.TOGGLE_BUTTERFLY,
+        pygame.K_m: Action.TOGGLE_MAP,
+        pygame.K_1: Action.SINGLE,
+        pygame.K_ESCAPE: Action.QUIT,
+    }
 
     def translate(self, ev: pygame.event.Event, size: tuple[int, int]) -> list[Event]:
         w, h = size
         if ev.type == pygame.QUIT:
             return [Action.QUIT]
-        if ev.type == pygame.KEYDOWN:
-            action = self.KEYS.get(ev.key)
-            if action is None and ev.key >= 0x80:  # typed a non-ASCII letter: go by position
-                action = self.SCANCODES.get(ev.scancode)
-            return [action] if action is not None else []
+        if ev.type == pygame.KEYDOWN and ev.key in self.KEYS:
+            return [self.KEYS[ev.key]]
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             return [Grab(ev.pos[0] / w, ev.pos[1] / h)]
         if ev.type == pygame.MOUSEMOTION:
@@ -103,9 +84,6 @@ class Drag:
 class App:
     FLING_WINDOW = 0.08  # seconds of drag history used to estimate release velocity
     MAP_FRAME_BUDGET = 0.02  # seconds of chaos-map computation per frame
-    PEN_SPEED = 360.0  # pixels per second the drawing machine's pen moves at speed ×1
-    PORTRAIT_MIN_SECONDS = 20.0  # shorter song portraits (quick toggles) aren't saved
-    DRAW_SIZE = 1.8  # title width, in pendulum reaches
 
     def __init__(self, config: Config | None = None, sources: Iterable[InputSource] = ()) -> None:
         self.cfg = config or Config()
@@ -142,37 +120,6 @@ class App:
         self.toast: tuple[str, float] | None = None
         self.screenshot_pending = False
 
-        # Music mode: off until toggled. Tests swap the factories for fakes.
-        self.music_factory: Callable[[], MusicInput] = lambda: SystemAudio(self.cfg.music_source)
-        self.nowplaying_factory: Callable[[], NowPlaying] = NowPlaying
-        self.music: MusicInput | None = None
-        self.music_frame = MusicFrame()
-        self.fx = render.MusicFX()
-
-        # Drawing machine: a chain of spinning arms writes the title of the song playing.
-        self.nowplaying: NowPlaying | None = None  # started the first time draw mode opens
-        self.machine: drawing.Machine | None = None
-        self.machine_renderer = render.DrawingRenderer()
-        self.drawn_track: Track | None = None  # whose title is drawn; None = placeholder
-        # A title takes a moment to turn into arms: done off the main loop so the animation
-        # doesn't stall when the song changes.
-        self.builder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="drawings")
-        self.building: tuple[Track, Future] | None = None
-        self.draw_span: tuple[int, int] | None = None  # ink the pen laid down this frame
-        self.pen: complex | None = None  # pen position on screen
-        self.mode_before_draw = Mode.SINGLE
-
-        # Pendulum band: three pendulums, one each for the bass, the mids and the treble.
-        self.band = Band(self.rng, self.cfg.dt)
-        self.band_views = [render.View(self.screen.get_size(), voice.params) for voice in VOICES]
-        self.band_trails = [render.Trail(self.cfg.trail_seconds, self.cfg.dt) for _ in VOICES]
-        self.band_flash = np.zeros(len(VOICES))  # 1 on a hit, then fades
-        self.mode_before_band = Mode.SINGLE
-
-        # Song portrait: a long exposure of the tips' paths through one song, saved when it ends.
-        self.portrait = render.Portrait(self.screen.get_size())
-        self.portrait_key = None  # (song, mode, window size) it belongs to; None = not exposing
-
         self.wall_time = 0.0  # real seconds since start
         self.anim_time = 0.0  # simulated seconds, also advances while dragging
         self.accumulator = 0.0
@@ -187,11 +134,6 @@ class App:
     def run(self) -> None:
         while self.running:
             self.frame(self.clock.tick(self.cfg.fps) / 1000.0)
-        if self.music is not None:
-            self._toggle_music()
-        if self.nowplaying is not None:
-            self.nowplaying.stop()
-        self.builder.shutdown(wait=False, cancel_futures=True)
         pygame.quit()
 
     def frame(self, frame_dt: float) -> None:
@@ -264,18 +206,6 @@ class App:
             case Action.SINGLE:
                 if self.mode is not Mode.SINGLE:
                     self._set_single(self.state[:, self.ref])
-            case Action.TOGGLE_MUSIC:
-                self._toggle_music()
-            case Action.TOGGLE_DRAW:
-                if self.mode is Mode.DRAW:
-                    self.mode = self.mode_before_draw
-                else:
-                    self._enter_draw()
-            case Action.TOGGLE_BAND:
-                if self.mode is Mode.BAND:
-                    self.mode = self.mode_before_band
-                else:
-                    self._enter_band()
             case Action.QUIT:
                 self.running = False
 
@@ -325,17 +255,10 @@ class App:
 
     def _reset(self) -> None:
         self.drag = None
-        self.portrait.lift()
         if self.mode is Mode.SINGLE:
             self._set_single(physics.make_state(*self._random_angles()))
         elif self.mode is Mode.BUTTERFLY:
             self._spawn_butterfly(self.n)
-        elif self.mode is Mode.DRAW:
-            self.machine.show(self.machine.drawing)  # draw it again
-        elif self.mode is Mode.BAND:
-            self.band.reset()
-            for trail in self.band_trails:
-                trail.clear()
         else:
             self._start_map()
 
@@ -363,8 +286,6 @@ class App:
 
     def _grab(self, x: float, y: float) -> None:
         sx, sy = self._to_pixels(x, y)
-        if self.mode in (Mode.DRAW, Mode.BAND):
-            return
         if self.mode is Mode.MAP:
             rect = render.map_rect(self.screen.get_size())
             if rect.collidepoint(sx, sy):
@@ -428,23 +349,9 @@ class App:
 
     def update(self, frame_dt: float) -> None:
         self.wall_time += frame_dt
-        if self.music is not None:
-            self.music_frame = self.music.take()
-            self._check_portrait()
         if self.mode is Mode.MAP:
             self._update_map()
             return
-        if self.mode is Mode.DRAW:
-            self._update_draw(frame_dt)
-            return
-        if self.mode is Mode.BAND:
-            self._update_band(frame_dt)
-            return
-        self._advance(frame_dt)
-        if self.music is not None:
-            self._update_fx(frame_dt)
-
-    def _advance(self, frame_dt: float) -> None:
         if self.paused and self.drag is None:
             return
 
@@ -459,8 +366,6 @@ class App:
             return
         if self.paused:
             return
-        if self.music is not None:
-            self.state = music.drive(self.state, self.params, self.music_frame, frame_dt * speed, self.rng)
 
         dt = self.cfg.dt
         self.accumulator += frame_dt * speed
@@ -469,28 +374,17 @@ class App:
             steps = self.cfg.max_substeps_per_frame
             self.accumulator = steps * dt
         self.accumulator -= steps * dt
-        exposing = self.portrait_key is not None and self.mode is Mode.SINGLE
-        visited = []
         for k in range(steps):
             self.prev_state = self.state
             self.state = physics.rk4_step(self.state, dt, self.params)
             if record_trail:
                 self._push_trail(self.state, self.anim_time - (steps - 1 - k) * dt)
-            if exposing:
-                visited.append(self.state[:, 0])
-        if visited:
-            states = np.stack(visited, axis=1)
-            _, _, x2, y2 = physics.positions(states, self.params)
-            vx, vy = physics.tip_velocity(states, self.params)
-            hue = render.speed_hue(np.hypot(vx, vy), self.params) + self.fx.hue
-            self.portrait.add(0, np.stack(self.view.to_screen(x2, y2), axis=1), render.hsv_to_rgb(hue, 0.8, 1.0))
-            self.portrait.seconds += frame_dt
 
     def _push_trail(self, state: np.ndarray, t: float) -> None:
         s = state[:, 0]
         _, _, x2, y2 = physics.positions(s, self.params)
         vx, vy = physics.tip_velocity(s, self.params)
-        self.trail.push(float(x2), float(y2), math.hypot(vx, vy), t, self.fx.hue)
+        self.trail.push(float(x2), float(y2), math.hypot(vx, vy), t)
 
     def render_state(self) -> np.ndarray:
         """State interpolated between physics steps, for smooth motion at any speed."""
@@ -518,32 +412,21 @@ class App:
         screen.blit(self.background, (0, 0))
         if self.mode is Mode.MAP:
             self.map_renderer.draw(screen, self.chaos_map, self.font, self._map_status())
-        elif self.mode is Mode.DRAW:
-            self._draw_machine()
-        elif self.mode is Mode.BAND:
-            self._draw_band()
         else:
             state = self.render_state()
             grabbed = self.drag.bob if self.drag else None
-            fx = self.fx
-            gain = 1.0
-            if self.music is not None:
-                fx.draw(screen, self.view)
-                gain = 0.8 + 0.4 * fx.bass + 0.3 * fx.flash
             if self.mode is Mode.SINGLE:
                 s = state[:, 0]
                 vx, vy = physics.tip_velocity(s, self.params)
                 speed = math.hypot(vx, vy)
-                rgb = render.hsv_to_rgb(render.speed_hue(speed, self.params) + fx.hue, 0.75, 1.0) * 255
+                rgb = render.hsv_to_rgb(render.speed_hue(speed, self.params), 0.75, 1.0) * 255
                 tip_color = tuple(int(c) for c in rgb)
                 if self.show_trail:
                     _, _, x2, y2 = physics.positions(s, self.params)
-                    head = (float(x2), float(y2), speed, fx.hue)
-                    self.trail.draw(screen, self.view, self.params, self.anim_time, head=head, gain=gain)
-                tip_scale = 1.0 + 0.3 * fx.bass + 0.35 * fx.flash
-                render.draw_pendulum(screen, self.view, s, self.params, tip_color, grabbed, tip_scale)
+                    self.trail.draw(screen, self.view, self.params, self.anim_time, head=(float(x2), float(y2), speed))
+                render.draw_pendulum(screen, self.view, s, self.params, tip_color, grabbed)
             else:
-                self.swarm.draw(screen, self.view, state, self.params, self.colors, gain)
+                self.swarm.draw(screen, self.view, state, self.params, self.colors)
                 if grabbed is not None:
                     x1, y1, x2, y2 = physics.positions(state[:, self.ref], self.params)
                     center = self.view.to_screen(*((x1, y1) if grabbed == 1 else (x2, y2)))
@@ -558,60 +441,30 @@ class App:
         fps = self.clock.get_fps()
         speed = SPEED_PRESETS[self.speed_index]
         g_name = GRAVITY_PRESETS[self.gravity_index][0] if self.gravity_index >= 0 else "custom"
-        swinging = self.mode in (Mode.SINGLE, Mode.BUTTERFLY)
-        if self.mode is Mode.DRAW:
-            count = f"   {drawing.ARMS} arms"
-        elif self.mode is Mode.BAND:
-            count = "   " + " · ".join(voice.name for voice in VOICES)
-        else:
-            count = f"   N = {self.n}" if swinging else ""
         lines = [
-            (f"FPS {fps:5.1f}   {self.mode.name.lower()}{count}", HUD_COLOR),
+            (f"FPS {fps:5.1f}   {self.mode.name.lower()}" + (f"   N = {self.n}" if self.mode is not Mode.MAP else ""), HUD_COLOR),
             (f"speed ×{speed:g}   g = {self.params.g:g} m/s² ({g_name})   dt = 1/{round(1 / self.cfg.dt)} s", HUD_COLOR),
         ]
-        if self.mode in (Mode.DRAW, Mode.BAND):  # the gravity presets don't apply here
-            lines[1] = (f"speed ×{speed:g}", HUD_COLOR)
-        if swinging:
+        if self.mode is not Mode.MAP:
             energies = physics.energy(self.state, self.params)
             text = f"energy {energies[self.ref]:+9.4f} J"
-            if self.music is not None:
-                text += "   driven by the music"
-            elif self.drag is None:  # drift is meaningless while a hand is adding energy
+            if self.drag is None:  # drift is meaningless while a hand is adding energy
                 drift = (energies - self.energy0) / physics.energy_scale(self.params)
                 label = "drift" if self.n == 1 else "max drift"
                 text += f"   {label} {float(np.max(np.abs(drift))) * 100:.5f} %"
             lines.append((text, HUD_COLOR))
-        if self.music is not None:
-            lines.append(self._music_status())
-        if self.mode is Mode.DRAW:
-            lines.append(self._drawing_status())
         flags = [name for name, on in (("PAUSED", self.paused), ("DRAGGING", self.drag is not None)) if on]
         if flags:
-            lines.append(("  ".join(flags), WARN_COLOR))
+            lines.append(("  ".join(flags), (255, 200, 120)))
         render.draw_panel(self.screen, self.font, lines, (12, 12))
 
         w, h = self.screen.get_size()
         if self.mode is Mode.MAP:
             help_text = "click map: launch that pendulum   M back   R recompute   G gravity   S screenshot   H hud   Esc quit"
-        elif self.mode is Mode.DRAW:
-            help_text = (
-                "drawing machine   D back   A music   R redraw   Space pause   +/- speed   "
-                "S screenshot   H hud   Esc quit"
-            )
-        elif self.mode is Mode.BAND:
-            help_text = (
-                "pendulum band   P back   A music   R reset   T trails   Space pause   +/- speed   "
-                "S screenshot   H hud   Esc quit"
-            )
-        elif self.music is not None:
-            help_text = (
-                "music mode   A off   P band   D draw   B butterfly   R reset   +/- speed   drag bobs   "
-                "S screenshot   H hud   Esc quit"
-            )
         else:
             help_text = (
-                "drag bobs   Space pause   R reset   T trail   +/- speed   G gravity   B butterfly   "
-                "M map   A music   P band   D draw   H hud   Esc quit"
+                "drag bobs   Space pause   R reset   T trail   +/- speed   G gravity   "
+                "B butterfly   M map   S screenshot   H hud   Esc quit"
             )
         render.blit_text(self.screen, self.font, help_text, (w / 2, h - 12), HUD_DIM_COLOR, anchor="midbottom")
 
@@ -644,235 +497,12 @@ class App:
                 lines.append(f"θ₁ = {theta1:+.3f}  θ₂ = {theta2:+.3f}  →  {outcome}")
         return lines
 
-    # ------------------------------------------------------------------ music
-
-    def _toggle_music(self) -> None:
-        if self.music is None:
-            self.music = self.music_factory()
-            self.music.start()
-            self._watch_songs()
-            self._show_toast("music mode on: play something!")
-        else:
-            self._finish_portrait()
-            self.portrait_key = None
-            self.music.stop()
-            self.music = None
-            self.music_frame = MusicFrame()
-            self.fx.reset()
-            self.energy0 = physics.energy(self.state, self.params)
-            self._show_toast("music mode off")
-
-    def _update_fx(self, frame_dt: float) -> None:
-        s = self.render_state()[:, self.ref]
-        _, _, x2, y2 = physics.positions(s, self.params)
-        vx, vy = physics.tip_velocity(s, self.params)
-        moving = 0.0 if self.paused and self.drag is None else SPEED_PRESETS[self.speed_index]
-        px_per_s = self.view.scale * moving
-        tip = self.view.to_screen(float(x2), float(y2))
-        self.fx.update(self.music_frame, frame_dt, tip, (float(vx) * px_per_s, -float(vy) * px_per_s))
-
-    def _music_status(self) -> tuple[str, tuple]:
-        if getattr(self.music, "error", False):
-            return f"♪ {self.music.status}", WARN_COLOR
-        f = self.music_frame
-        meter = "█" * round(8 * f.level) + "·" * (8 - round(8 * f.level))
-        bass = "█" * round(4 * f.bass) + "·" * (4 - round(4 * f.bass))
-        tempo = f"{f.bpm:3.0f} bpm" if f.bpm else "  … bpm"
-        portrait = ""
-        if self.portrait_key is not None:
-            minutes, seconds = divmod(int(self.portrait.seconds), 60)
-            portrait = f"   portrait {minutes}:{seconds:02d}"
-        return f"♪ {self.music.status}   level {meter}  bass {bass}  {tempo}{portrait}", MUSIC_COLOR
-
-    def _watch_songs(self) -> None:
-        """Start asking music players what's playing, if nothing is asking yet."""
-        if self.nowplaying is None:
-            self.nowplaying = self.nowplaying_factory()
-            self.nowplaying.start()
-
-    # ------------------------------------------------------------------ song portrait
-
-    def _check_portrait(self) -> None:
-        """A new song, mode or window size ends the current portrait and starts the next."""
-        exposing = self.mode in (Mode.SINGLE, Mode.BAND)
-        key = (self.nowplaying.track, self.mode, self.screen.get_size()) if exposing else None
-        if key != self.portrait_key:
-            self._finish_portrait()
-            self.portrait.clear(self.screen.get_size())
-            self.portrait_key = key
-
-    def _finish_portrait(self) -> None:
-        """Save the portrait of the song that just ended, if it played long enough."""
-        if self.portrait_key is None or self.portrait.seconds < self.PORTRAIT_MIN_SECONDS:
-            return
-        track, mode = self.portrait_key[0], self.portrait_key[1]
-        title = track.title if track else "Untitled song"
-        minutes, seconds = divmod(int(self.portrait.seconds), 60)
-        subtitle = " · ".join(
-            part for part in (track.artist if track else "", f"{minutes}:{seconds:02d}", mode.name.lower(), time.strftime("%Y-%m-%d")) if part
-        )
-        slug = "".join(c if c.isalnum() else "_" for c in title.lower()).strip("_")[:40] or "song"
-        path = Path(self.cfg.screenshot_dir) / f"portrait_{slug}_{time.strftime('%Y%m%d_%H%M%S')}.png"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        pygame.image.save(self.portrait.image(title, subtitle), str(path))
-        self.portrait.seconds = 0.0
-        self._show_toast(f"saved song portrait {path}")
-
-    # ------------------------------------------------------------------ pendulum band
-
-    def _enter_band(self) -> None:
-        self.drag = None
-        self.mode_before_band = self.mode
-        self.mode = Mode.BAND
-        self._place_band()
-        if self.music is None:  # the band only plays along to music
-            self._toggle_music()
-
-    def _place_band(self) -> None:
-        """Three pendulums side by side, all at one scale so their sizes really differ."""
-        w, h = self.screen.get_size()
-        longest = max(v.params.L1 + v.params.L2 for v in VOICES)
-        scale = min(0.45 * w / len(VOICES), 0.4 * h) / longest
-        bob = max(4.0, 0.07 * scale)  # the mid pendulum's bob size; masses scale it from there
-        for i, (view, voice) in enumerate(zip(self.band_views, VOICES)):
-            pivot = (w * (2 * i + 1) / (2 * len(VOICES)), 0.42 * h)
-            view.place((w, h), pivot, scale, voice.params.L1 + voice.params.L2, bob)
-
-    def _update_band(self, frame_dt: float) -> None:
-        frame = self.music_frame
-        hits = np.array(frame.hits)
-        self.band_flash = np.maximum(self.band_flash * math.exp(-frame_dt / 0.2), hits)
-        self.fx.update(frame, frame_dt)
-        if self.paused:
-            return
-        speed = SPEED_PRESETS[self.speed_index]
-        self.anim_time += frame_dt * speed
-        visited = self.band.advance(frame, frame_dt * speed, self.cfg.max_substeps_per_frame)
-        p = self.band.params
-        tips = []
-        for k, state in enumerate(visited):
-            t = self.anim_time - (len(visited) - 1 - k) * self.cfg.dt
-            _, _, x2, y2 = physics.positions(state, p)
-            vx, vy = physics.tip_velocity(state, p)
-            tips.append((x2, y2))
-            for i, trail in enumerate(self.band_trails):
-                trail.push(float(x2[i]), float(y2[i]), math.hypot(vx[i], vy[i]), t)
-        if tips and self.portrait_key is not None:
-            x2, y2 = np.array(tips).transpose(1, 2, 0)  # (pendulum, step)
-            for i, (view, voice) in enumerate(zip(self.band_views, VOICES)):
-                color = np.tile(render.hsv_to_rgb(voice.hue, 0.8, 1.0), (len(tips), 1))
-                self.portrait.add(i, np.stack(view.to_screen(x2[i], y2[i]), axis=1), color)
-            self.portrait.seconds += frame_dt
-
-        # Each pendulum's own hits throw sparks off its tip, in its colour.
-        state = self.band.render_state()
-        _, _, x2, y2 = physics.positions(state, p)
-        vx, vy = physics.tip_velocity(state, p)
-        for i, (view, voice) in enumerate(zip(self.band_views, VOICES)):
-            if hits[i] > 0:
-                tip = view.to_screen(float(x2[i]), float(y2[i]))
-                velocity = (float(vx[i]) * view.scale * speed, -float(vy[i]) * view.scale * speed)
-                self.fx.hit(tip, velocity, hits[i], voice.hue)
-
-    def _draw_band(self) -> None:
-        screen = self.screen
-        self.fx.draw(screen, None)
-        state = self.band.render_state()
-        _, _, x2, y2 = physics.positions(state, self.band.params)
-        vx, vy = physics.tip_velocity(state, self.band.params)
-        frame = self.music_frame
-        loudness = np.clip(np.array([frame.bass, frame.mid, frame.treble]), 0.0, 1.0)
-        w, h = screen.get_size()
-        for i, (view, voice, trail) in enumerate(zip(self.band_views, VOICES, self.band_trails)):
-            flash = float(self.band_flash[i])
-            if self.show_trail:
-                head = (float(x2[i]), float(y2[i]), math.hypot(vx[i], vy[i]), 0.0)
-                trail.draw(screen, view, voice.params, self.anim_time, head=head, gain=0.8 + 0.6 * flash, hue=voice.hue)
-            color = tuple(int(c) for c in render.hsv_to_rgb(voice.hue, 0.7 - 0.5 * flash, 1.0) * 255)
-            render.draw_pendulum(screen, view, state[:, i], voice.params, color, None, 1.0 + 0.6 * flash)
-
-            # Name and a loudness meter for each part, along the bottom.
-            x = view.pivot[0]
-            render.blit_text(screen, self.font, voice.name.upper(), (x, h - 78), color, anchor="midbottom")
-            bar = pygame.Rect(0, 0, 120, 6)
-            bar.midtop = (round(x), h - 72)
-            pygame.draw.rect(screen, (35, 36, 50), bar)
-            pygame.draw.rect(screen, color, (bar.x, bar.y, round(bar.width * loudness[i]), bar.height))
-
-    # ------------------------------------------------------------------ drawing machine
-
-    def _enter_draw(self) -> None:
-        self.drag = None
-        self.mode_before_draw = self.mode
-        self.mode = Mode.DRAW
-        self._watch_songs()
-        if self.machine is None:
-            self.drawn_track = self.nowplaying.track
-            self.machine = drawing.Machine(self._title_drawing(self.drawn_track))
-
-    def _title_drawing(self, track: Track | None) -> drawing.FourierDrawing:
-        """The song title, with the artist smaller underneath, as something the arms can draw."""
-        lines = [("play a song", 1.0)]
-        if track is not None:  # at most two lines each, so long names don't shrink everything
-            title = textwrap.wrap(track.title, 14, max_lines=2, placeholder="…") or [track.title]
-            artist = textwrap.wrap(track.artist, 20, max_lines=2, placeholder="…")
-            lines = [(line, 1.0) for line in title] + [(line, 0.55) for line in artist]
-        try:
-            return drawing.FourierDrawing.from_lines(render.text_lines(lines), self.DRAW_SIZE)
-        except ValueError:  # nothing drawable (e.g. glyphs the font lacks)
-            return drawing.FourierDrawing.from_lines(render.text_lines([("♪", 1.0)]), self.DRAW_SIZE)
-
-    def _update_draw(self, frame_dt: float) -> None:
-        machine = self.machine
-        track = self.nowplaying.track
-        pending = self.building[0] if self.building else self.drawn_track
-        if track is not None and track != pending:  # a new song: build its title in the background
-            self.building = (track, self.builder.submit(self._title_drawing, track))
-        if self.building is not None and self.building[1].done():
-            track, title = self.building[0], self.building[1].result()
-            self.building = None
-            machine.show(title)
-            self.drawn_track = track
-            self._show_toast(f"drawing: {track}")
-
-        cycles = 0.0
-        if not self.paused:
-            rate = self.PEN_SPEED / (machine.drawing.length * self.view.reach) * SPEED_PRESETS[self.speed_index]
-            if self.music is not None:  # louder is faster, and the pen dashes on each beat
-                rate *= 0.6 + 0.9 * self.music_frame.level + 1.5 * self.fx.flash
-            cycles = frame_dt * rate
-        self.draw_span = machine.advance(cycles, 0.0 if self.paused else frame_dt)
-
-        tip = complex(*self.view.pivot) + drawing.arms(machine.coefficients, machine.t)[-1] * self.view.reach
-        velocity = (tip - self.pen) / frame_dt if self.pen is not None and frame_dt > 0 else 0j
-        self.pen = tip
-        if self.music is not None:
-            self.fx.update(self.music_frame, frame_dt, (tip.real, tip.imag), (velocity.real, velocity.imag))
-
-    def _draw_machine(self) -> None:
-        fx = self.fx
-        if self.music is not None:
-            fx.draw(self.screen, self.view)
-            hue, pulse = fx.hue, min(1.0, fx.bass + fx.flash)
-        else:  # without music, the ink runs through the colours as the drawing goes on
-            hue, pulse = 0.55 + 0.5 * self.machine.progress, 0.0
-        color = tuple(int(c) for c in render.hsv_to_rgb(hue, 0.7, 1.0) * 255)
-        self.machine_renderer.draw(self.screen, self.view, self.machine, self.draw_span, color, pulse)
-
-    def _drawing_status(self) -> tuple[str, tuple]:
-        track = self.drawn_track
-        if track is None:
-            return f"✎ {self.nowplaying.status or 'waiting for a song'}", HUD_DIM_COLOR
-        name = str(track) if len(str(track)) <= 60 else str(track)[:59] + "…"
-        return f"✎ {name} · {self.machine.progress:.0%}", MUSIC_COLOR
-
     # ------------------------------------------------------------------ misc
 
     def _layout(self) -> None:
         self.screen = pygame.display.get_surface()
         size = self.screen.get_size()
         self.view.resize(size, self.params)
-        self._place_band()
         self.background = render.make_background(size)
 
     def _show_toast(self, text: str, seconds: float = 3.0) -> None:
