@@ -22,7 +22,7 @@ from typing import Iterable
 import numpy as np
 import pygame
 
-from chaos_pendulum import physics, render
+from chaos_pendulum import analysis, physics, render
 from chaos_pendulum.chaos_map import ChaosMap, save_png
 from chaos_pendulum.config import GRAVITY_PRESETS, HUD_COLOR, HUD_DIM_COLOR, SPEED_PRESETS, Config
 from chaos_pendulum.events import Action, Event, EventQueue, Grab, InputSource, Move, Release, SpawnButterfly
@@ -56,6 +56,8 @@ class PygameInput:
         (pygame.K_b, pygame.KSCAN_B, Action.TOGGLE_BUTTERFLY),
         (pygame.K_m, pygame.KSCAN_M, Action.TOGGLE_MAP),
         (pygame.K_1, pygame.KSCAN_1, Action.SINGLE),
+        (pygame.K_p, pygame.KSCAN_P, Action.TOGGLE_PLOTS),
+        (pygame.K_c, pygame.KSCAN_C, Action.CLEAR_PLOT),
         (pygame.K_ESCAPE, pygame.KSCAN_ESCAPE, Action.QUIT),
     )
     KEYS = {key: action for key, _, action in BINDINGS}
@@ -129,6 +131,17 @@ class App:
         self.toast: tuple[str, float] | None = None
         self.screenshot_pending = False
 
+        # Measurement panels: the phase-space section (single) and the swarm's spread (butterfly).
+        self.show_plots = True
+        self.section = render.SectionPlot()
+        self.runs = 0  # each new run gets its own colour of dots
+        self.spread_t0 = 0.0  # simulated time the butterfly measurement started
+        self.spread: tuple[list[float], list[float]] = ([], [])  # (seconds, log10 spread)
+        self.spread_fit: tuple[float, float] | None = None
+        self.spread_window = self.SPREAD_SECONDS
+        self.probe: np.ndarray | None = None  # the current run, simulated ahead to fill in the section
+        self.probe_dots = 0
+
         self.wall_time = 0.0  # real seconds since start
         self.anim_time = 0.0  # simulated seconds, also advances while dragging
         self.accumulator = 0.0
@@ -196,8 +209,15 @@ class App:
                 self.gravity_index = (self.gravity_index + 1) % len(GRAVITY_PRESETS)
                 self.params = replace(self.params, g=GRAVITY_PRESETS[self.gravity_index][1])
                 self.energy0 = physics.energy(self.state, self.params)
+                self.section.clear()  # a different gravity is a different system
+                self._new_run()
                 if self.mode is Mode.MAP:
                     self._start_map()
+            case Action.TOGGLE_PLOTS:
+                self.show_plots = not self.show_plots
+            case Action.CLEAR_PLOT:
+                self.section.clear()
+                self._new_run()
             case Action.SCREENSHOT:
                 self.screenshot_pending = True
             case Action.TOGGLE_HUD:
@@ -237,6 +257,7 @@ class App:
         self.energy0 = physics.energy(state, self.params)
         self.trail.clear()
         self.swarm.reset()
+        self._new_run()
 
     def _set_single(self, state: np.ndarray) -> None:
         self.mode = Mode.SINGLE
@@ -353,6 +374,7 @@ class App:
             return
         self.drag = None
         self.energy0 = physics.energy(self.state, self.params)
+        self._new_run()  # a fling starts a new run (and dragging re-synchronized the swarm)
 
     # ------------------------------------------------------------------ update
 
@@ -388,6 +410,10 @@ class App:
             self.state = physics.rk4_step(self.state, dt, self.params)
             if record_trail:
                 self._push_trail(self.state, self.anim_time - (steps - 1 - k) * dt)
+        if self.mode is Mode.SINGLE:
+            self._probe_section()
+        if self.mode is Mode.BUTTERFLY:
+            self._measure_spread()
 
     def _push_trail(self, state: np.ndarray, t: float) -> None:
         s = state[:, 0]
@@ -440,6 +466,8 @@ class App:
                     x1, y1, x2, y2 = physics.positions(state[:, self.ref], self.params)
                     center = self.view.to_screen(*((x1, y1) if grabbed == 1 else (x2, y2)))
                     pygame.draw.aacircle(screen, (255, 255, 255), center, self.view.bob_radius + 4, 2)
+        if self.show_plots and self.mode in (Mode.SINGLE, Mode.BUTTERFLY):
+            self._draw_plots()
         if self.show_hud:
             self._draw_hud()
         if self.toast and self.toast[1] > self.wall_time:
@@ -473,9 +501,65 @@ class App:
         else:
             help_text = (
                 "drag bobs   Space pause   R reset   T trail   +/- speed   G gravity   "
-                "B butterfly   M map   S screenshot   H hud   Esc quit"
+                "B butterfly   M map   P plots   C clear   S shot   H hud   Esc quit"
             )
         render.blit_text(self.screen, self.font, help_text, (w / 2, h - 12), HUD_DIM_COLOR, anchor="midbottom")
+
+    # ------------------------------------------------------------------ measurements
+
+    SPREAD_SECONDS = 15.0  # longest the butterfly measurement runs (it usually saturates well before)
+    PROBE_STEPS = 100  # physics steps per frame for the section's probe (≈ 50× real time)
+    PROBE_DT = 1.0 / 120.0
+    PROBE_DOTS = 600  # dots per run; then the probe rests
+
+    def _new_run(self) -> None:
+        """A fresh start: new colour for the section's dots, and the swarm's spread measured anew."""
+        self.runs += 1
+        self.run_color = tuple(int(c) for c in render.hsv_to_rgb((0.62 + 0.618034 * self.runs) % 1.0, 0.65, 1.0) * 255)
+        self.spread_t0 = self.anim_time
+        self.spread = ([], [])
+        self.spread_fit = None
+        self.spread_window = self.SPREAD_SECONDS
+        self.probe = self.state[:, 0].copy() if hasattr(self, "state") else None
+        self.probe_dots = 0
+
+    def _probe_section(self) -> None:
+        """Run the current pendulum's future fast, off screen, collecting its section dots.
+
+        At real speed the inner arm passes the bottom only every second or two: far too few
+        dots to see the curves. The probe is the same run (same start, same physics), just
+        ahead of what's on screen.
+        """
+        if self.probe is None or self.probe_dots >= self.PROBE_DOTS:
+            return
+        for _ in range(self.PROBE_STEPS):
+            before = self.probe
+            self.probe = physics.rk4_step(before, self.PROBE_DT, self.params)
+            crossing = analysis.section_crossing(before, self.probe)
+            if crossing is not None:
+                self.section.add(*crossing, self.run_color)
+                self.probe_dots += 1
+
+    def _measure_spread(self) -> None:
+        times, values = self.spread
+        t = self.anim_time - self.spread_t0
+        if self.n > 1 and t <= self.spread_window:
+            times.append(t)
+            values.append(analysis.spread(self.state, self.ref, self.params))
+            if values[-1] > -0.3 and self.spread_window == self.SPREAD_SECONDS:  # scattered: zoom the time axis to fit
+                self.spread_window = float(np.clip(np.ceil(1.6 * t), 4.0, self.SPREAD_SECONDS))
+            if len(times) % 15 == 0:
+                self.spread_fit = analysis.lyapunov(times, values)
+
+    def _draw_plots(self) -> None:
+        w, _ = self.screen.get_size()
+        if self.mode is Mode.BUTTERFLY:
+            rect = pygame.Rect(w - 392, 12, 380, 240)
+            render.draw_divergence(self.screen, self.font, rect, *self.spread, self.spread_fit, self.spread_window)
+        elif self.mode is Mode.SINGLE:
+            rect = pygame.Rect(w - 392, 12, 380, 340)
+            omega_max = 4.0 * math.sqrt(self.params.g / self.params.L2)
+            self.section.draw(self.screen, self.font, rect, omega_max)
 
     def _map_status(self) -> list[str]:
         cmap = self.chaos_map

@@ -58,6 +58,8 @@ class Action(Enum):
     TOGGLE_BUTTERFLY = auto()
     TOGGLE_MAP = auto()
     SINGLE = auto()
+    TOGGLE_PLOTS = auto()
+    CLEAR_PLOT = auto()
     QUIT = auto()
 
 

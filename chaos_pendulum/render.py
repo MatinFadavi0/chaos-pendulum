@@ -324,3 +324,104 @@ def draw_panel(surface: pygame.Surface, font: pygame.font.Font, lines: list[tupl
     for img in images:
         surface.blit(img, (pos[0] + pad, y))
         y += img.get_height() + gap
+
+
+# ---------------------------------------------------------------------- measurement panels
+
+PLOT_BACKGROUND = (0, 0, 0, 150)
+PLOT_AXIS = (70, 74, 92)
+PLOT_LINE = (255, 170, 70)
+SUPERSCRIPT = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def _plot_frame(surface: pygame.Surface, font: pygame.font.Font, rect: pygame.Rect, title: str) -> pygame.Rect:
+    """Translucent panel with a title; returns the area left for the plot."""
+    panel = pygame.Surface(rect.size, pygame.SRCALPHA)
+    panel.fill(PLOT_BACKGROUND)
+    surface.blit(panel, rect)
+    blit_text(surface, font, title, (rect.x + 10, rect.y + 8), config.HUD_COLOR)
+    line = font.get_linesize()
+    return pygame.Rect(rect.x + 44, rect.y + 14 + line, rect.width - 56, rect.height - 44 - 2 * line)
+
+
+def draw_divergence(surface, font, rect: pygame.Rect, times, log_spread, fit, t_max: float) -> None:
+    """How far apart the butterfly swarm has drifted over time, on a log scale, with the
+    fitted exponential growth (a straight line on this scale) and its rate."""
+    lo, hi = -5.0, 1.0
+    plot = _plot_frame(surface, font, rect, "butterfly: how far apart")
+
+    def to_px(t, y):
+        return plot.left + plot.width * t / t_max, plot.bottom - plot.height * (np.clip(y, lo, hi) - lo) / (hi - lo)
+
+    for decade in range(int(lo), int(hi) + 1, 2):
+        _, y = to_px(0, decade)
+        pygame.draw.line(surface, PLOT_AXIS, (plot.left, y), (plot.right, y))
+        blit_text(surface, font, f"10{str(decade).translate(SUPERSCRIPT)}", (plot.left - 6, y), config.HUD_DIM_COLOR, anchor="midright")
+    pygame.draw.rect(surface, PLOT_AXIS, plot, 1)
+    blit_text(surface, font, f"{t_max:g} s", (plot.right, plot.bottom + 4), config.HUD_DIM_COLOR, anchor="topright")
+
+    if fit is not None:
+        rate, intercept = fit
+        slope = rate / math.log(10.0)
+        t_hit = min(t_max, (hi - intercept) / slope)
+        pygame.draw.line(surface, config.HUD_DIM_COLOR, to_px(0, intercept), to_px(t_hit, intercept + slope * t_hit))
+    if len(times) >= 2:
+        x, y = to_px(np.asarray(times), np.asarray(log_spread))
+        pygame.draw.aalines(surface, PLOT_LINE, False, np.stack([x, y], axis=1).tolist())
+
+    if fit is not None:
+        text, color = f"λ ≈ {fit[0]:.2f}/s · gap ×10 every {math.log(10.0) / fit[0]:.1f} s", PLOT_LINE
+    elif len(times) and times[-1] > 6.0:
+        text, color = "gap not growing: not chaotic", config.HUD_COLOR
+    else:
+        text, color = "measuring…", config.HUD_DIM_COLOR
+    blit_text(surface, font, text, (rect.x + 10, rect.bottom - 8), color, anchor="bottomleft")
+
+
+class SectionPlot:
+    """The Poincaré section as a panel. Dots pile up run after run, one colour per run."""
+
+    MAX_POINTS = 50_000
+
+    def __init__(self) -> None:
+        self.points: list[tuple[float, float, tuple]] = []  # θ2, ω2, colour
+        self._surface: pygame.Surface | None = None
+        self._key = None
+        self._drawn = 0
+
+    def clear(self) -> None:
+        self.points.clear()
+        self._key = None
+
+    def add(self, theta2: float, omega2: float, color) -> None:
+        if len(self.points) < self.MAX_POINTS:
+            self.points.append((theta2, omega2, color))
+
+    def draw(self, surface, font, rect: pygame.Rect, omega_max: float) -> None:
+        plot = _plot_frame(surface, font, rect, "phase space (Poincaré section)")
+        blit_text(surface, font, "a dot each time the inner arm", (rect.x + 10, rect.y + 8 + font.get_linesize()), config.HUD_DIM_COLOR)
+        blit_text(surface, font, "swings through the bottom", (rect.x + 10, rect.y + 8 + 2 * font.get_linesize()), config.HUD_DIM_COLOR)
+        plot = pygame.Rect(plot.x, plot.y + 2 * font.get_linesize(), plot.width, plot.height - 2 * font.get_linesize())
+        key = (plot.size, omega_max)
+        if key != self._key:  # new size or scale: redraw every dot
+            self._surface = pygame.Surface(plot.size, pygame.SRCALPHA)
+            self._key, self._drawn = key, 0
+        w, h = plot.size
+        for theta2, omega2, color in self.points[self._drawn :]:
+            if abs(omega2) < omega_max:
+                x = (theta2 + math.pi) / (2 * math.pi) * (w - 1)
+                y = (1.0 - (omega2 + omega_max) / (2 * omega_max)) * (h - 1)
+                self._surface.set_at((round(x), round(y)), color)
+        self._drawn = len(self.points)
+
+        pygame.draw.line(surface, PLOT_AXIS, (plot.centerx, plot.top), (plot.centerx, plot.bottom))
+        pygame.draw.line(surface, PLOT_AXIS, (plot.left, plot.centery), (plot.right, plot.centery))
+        surface.blit(self._surface, plot)
+        pygame.draw.rect(surface, PLOT_AXIS, plot, 1)
+        dim = config.HUD_DIM_COLOR
+        blit_text(surface, font, "−π", (plot.left, plot.bottom + 3), dim, anchor="topleft")
+        blit_text(surface, font, "θ₂", (plot.centerx, plot.bottom + 3), dim, anchor="midtop")
+        blit_text(surface, font, "π", (plot.right, plot.bottom + 3), dim, anchor="topright")
+        blit_text(surface, font, "ω₂", (plot.left - 6, plot.centery), dim, anchor="midright")
+        hint = f"{len(self.points):,} dots · curves: calm, spray: chaos"
+        blit_text(surface, font, hint, (rect.x + 10, rect.bottom - 8), dim, anchor="bottomleft")

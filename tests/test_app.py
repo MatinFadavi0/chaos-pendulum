@@ -151,3 +151,28 @@ def test_shortcuts_work_on_non_latin_keyboard_layouts(app):
     assert press(pygame.K_COMMA, pygame.KSCAN_M) == []
     assert press(pygame.K_m, pygame.KSCAN_SEMICOLON) == [Action.TOGGLE_MAP]
 
+
+def test_phase_space_fills_in_from_the_probe(app):
+    app._set_single(physics.make_state(0.3, 0.42))
+    run(app, 3.0)
+    assert len(app.section.points) > 30  # the probe runs ahead much faster than real time
+    colors = {c for _, _, c in app.section.points}
+    app.post(Action.RESET)
+    run(app, 2.0)
+    assert {c for _, _, c in app.section.points} - colors  # a new run, a new colour
+    app.post(Action.CLEAR_PLOT)
+    run(app, 1 / 60)
+    assert len(app.section.points) < 30
+
+
+def test_butterfly_measures_how_fast_the_swarm_spreads(app):
+    app._set_single(physics.make_state(2.0, 2.6))
+    app.post(SpawnButterfly(200))
+    run(app, 10.0)
+    times, values = app.spread
+    assert values[-1] > values[0] + 3
+    assert app.spread_fit is not None and app.spread_fit[0] > 0.5
+    app.post(Action.SCREENSHOT)
+    run(app, 1 / 60)
+    assert len(os.listdir(app.cfg.screenshot_dir)) == 1
+
