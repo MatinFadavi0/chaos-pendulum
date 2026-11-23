@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from chaos_pendulum import analysis, physics
+from chaos_pendulum.chain import Chain
 from chaos_pendulum.physics import Params
 
 DT = 1.0 / 240.0
@@ -56,3 +57,23 @@ def test_regular_motion_draws_a_closed_curve_in_the_section():
     # Quasi-periodic: the dots stay on a thin curve, a small region of the plane.
     assert np.ptp(dots[:, 0]) < 1.5 and np.ptp(dots[:, 1]) < 6.0
 
+
+def test_two_link_chain_is_the_double_pendulum():
+    chain = Chain(2)
+    chain.state = np.array([[2.0, 2.6], [0.3, -0.2]])
+    double = physics.make_state(2.0, 2.6, 0.3, -0.2)
+    for _ in range(240):
+        chain.step(DT)
+        double = physics.rk4_step(double, DT, Params())
+    np.testing.assert_allclose(chain.state, double[[0, 2, 1, 3]].reshape(2, 2), atol=1e-12)
+
+
+@pytest.mark.parametrize("links", [3, 6])
+def test_chain_conserves_energy(links):
+    chain = Chain(links)
+    chain.state[0] = np.linspace(2.0, 2.6, links)
+    e0 = chain.energy()
+    for _ in range(round(10 * 120 * links)):
+        chain.step(1.0 / (120 * links))
+    assert abs(chain.energy() - e0) / chain.energy_scale() < 1e-4
+    assert np.ptp(chain.state[0]) > 0.5  # it really moved
