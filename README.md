@@ -6,7 +6,8 @@ A real-time double pendulum that shows chaos theory, and measures it.
 
 - **Single**: one pendulum with a glowing trail. Grab a bob and fling it. A **phase-space plot**
   (Poincaré section) fills in beside it: calm swings trace neat closed curves, wild ones spray
-  dots everywhere, so you can see order turn into chaos.
+  dots everywhere, so you can see order turn into chaos. A faint **ghost** pendulum starts a
+  millionth of a radian away and swings on top of it, until chaos pulls them apart.
 - **Butterfly**: 500 pendulums that start a millionth of a radian apart, swing as one, then fly
   apart. A live graph shows the gap growing exponentially and measures how fast: the
   **Lyapunov exponent**.
@@ -38,6 +39,7 @@ Needs [uv](https://docs.astral.sh/uv/); it fetches Python 3.12, NumPy and pygame
 | `B` / `N` / `M` / `1` | Butterfly / chain / chaos map / single |
 | `[` / `]` | Fewer / more links (chain) |
 | `P` / `C` | Show plots / clear the phase-space dots |
+| `O` | Ghost pendulum on / off |
 | `G` / `T` / `H` | Gravity preset / trail / HUD |
 | `S` / `Esc` | Screenshot / quit |
 
