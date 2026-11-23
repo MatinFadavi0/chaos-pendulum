@@ -3,6 +3,7 @@ name = "chaos-pendulum"
 version = "0.1.0"
 description = "Interactive real-time double pendulum: fading trails, butterfly effect, and a chaos fractal map."
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "MatinFadavi0", email = "mtn.f1384@gmail.com" }
 ]
