@@ -159,6 +159,102 @@ class ChaosMap:
             self.image.reshape(-1, 3)[self._active] = NEVER_COLOR
 
 
+class LyapunovMap:
+    """How chaotic each starting position is: its largest Lyapunov exponent, per pixel.
+
+    The pixels are the same starts as in ``ChaosMap``. Beside every pendulum rides a copy
+    nudged by ``D0``; every few steps the gap between the two is measured, its growth is
+    added up on a log scale, and the copy is pulled back to ``D0`` along the same direction
+    (Benettin's method). The average growth rate is the exponent: near 0 for regular
+    motion, well above it for chaos. The picture sharpens as the averages settle.
+    """
+
+    name = "Lyapunov map"
+    legend_title = "chaos (λ)"
+    D0 = 1e-8
+    RENORMALIZE = 10  # steps between measurements
+
+    grid_angles = ChaosMap.grid_angles
+    angles_at = ChaosMap.angles_at
+
+    def __init__(self, width: int, height: int, params: Params = Params(), dt: float = 0.02, t_max: float = 15.0) -> None:
+        self.width = width
+        self.height = height
+        self.params = params
+        self.dt = dt
+        self.t_max = t_max
+        self.total_steps = max(self.RENORMALIZE, round(t_max / dt))
+        self.steps = 0
+        # Colours run up to 0.75 per natural time unit √(L/g) (≈ 2.3/s on Earth), about
+        # the most chaotic starts there are.
+        self.lambda_max = 0.75 / float(np.sqrt(params.L1 / params.g))
+        self._weight = 0.5 * (params.L1 + params.L2) / params.g  # ω² scale, as in analysis.separation
+
+        theta1, theta2 = self.grid_angles()
+        start = physics.make_state(theta1.ravel(), theta2.ravel())
+        nudge = np.zeros((4, 1))
+        nudge[0] = self.D0
+        self._pair = np.concatenate([start, start + nudge], axis=1)  # pendulums, then their copies
+        self._log_growth = np.zeros(width * height)
+        self.exponent = np.zeros(width * height)
+        self.image = np.empty((height, width, 3), dtype=np.uint8)
+        self.image[:] = PENDING_COLOR
+
+    @property
+    def time(self) -> float:
+        return self.steps * self.dt
+
+    @property
+    def progress(self) -> float:
+        return self.steps / self.total_steps
+
+    @property
+    def done(self) -> bool:
+        return self.steps >= self.total_steps
+
+    def advance(self, steps: int) -> None:
+        """Run up to ``steps`` more integration steps; the picture updates at each measurement."""
+        n = self.width * self.height
+        for _ in range(steps):
+            if self.done:
+                break
+            self._pair = physics.rk4_step(self._pair, self.dt, self.params)
+            self.steps += 1
+            if self.steps % self.RENORMALIZE == 0 or self.done:
+                state, copy = self._pair[:, :n], self._pair[:, n:]
+                delta = copy - state
+                gap = np.sqrt(delta[0] ** 2 + delta[2] ** 2 + (delta[1] ** 2 + delta[3] ** 2) * self._weight)
+                gap = np.maximum(gap, 1e-300)
+                self._log_growth += np.log(gap / self.D0)
+                self._pair[:, n:] = state + delta * (self.D0 / gap)
+                self.exponent = self._log_growth / self.time
+                self.image = lyapunov_colors(self.exponent, self.lambda_max).reshape(self.height, self.width, 3)
+
+    def legend(self, n: int) -> tuple[np.ndarray, list[tuple[float, str]]]:
+        """Colours for a legend bar ``n`` pixels tall, most chaotic at the top, and its ticks."""
+        values = np.linspace(self.lambda_max, 0.0, n)
+        ticks = [(s, f"{self.lambda_max * (1.0 - s):.2g} /s") for s in (0.0, 0.5, 1.0)]
+        return lyapunov_colors(values, self.lambda_max), ticks
+
+    def progress_text(self) -> str:
+        return f"t = {self.time:4.1f} / {self.t_max:g} s · the exponents settle as time goes on"
+
+    def describe(self, u: float, v: float) -> str:
+        theta1, theta2 = self.angles_at(u, v)
+        col = min(int(u * self.width), self.width - 1)
+        row = min(int(v * self.height), self.height - 1)
+        rate = self.exponent[row * self.width + col]
+        verdict = "chaotic" if rate > 0.15 * self.lambda_max else "regular"
+        return f"θ₁ = {theta1:+.3f}  θ₂ = {theta2:+.3f}  →  λ ≈ {rate:.2f}/s ({verdict})"
+
+
+def lyapunov_colors(exponent: np.ndarray, lambda_max: float) -> np.ndarray:
+    """Map Lyapunov exponents to RGB (uint8): the flip-time colours, most chaotic brightest."""
+    s = 1.0 - np.clip(np.asarray(exponent) / lambda_max, 0.0, 1.0)
+    rgb = np.stack([np.interp(s, _STOPS, _STOP_COLORS[:, c]) for c in range(3)], axis=-1)
+    return rgb.astype(np.uint8)
+
+
 def save_png(image: np.ndarray, path: str | Path) -> Path:
     """Write an ``(H, W, 3)`` uint8 image to a PNG file, creating parent directories."""
     import pygame  # only needed for writing the file

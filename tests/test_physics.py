@@ -128,3 +128,18 @@ def test_chaos_map_respects_energy_bound_and_symmetry():
     same = np.isclose(grid, grid[::-1, ::-1]) | (np.isinf(grid) & np.isinf(grid[::-1, ::-1]))
     assert same.mean() > 0.98
     assert cmap.image.shape == (40, 40, 3) and cmap.image.dtype == np.uint8
+
+
+def test_lyapunov_map_finds_order_in_the_middle_and_chaos_outside():
+    from chaos_pendulum.chaos_map import LyapunovMap
+
+    lmap = LyapunovMap(40, 40, Params(), dt=0.02, t_max=15.0)
+    while not lmap.done:
+        lmap.advance(50)
+    exponent = lmap.exponent.reshape(40, 40)
+    assert exponent[18:22, 18:22].max() < 0.2  # small swings near hanging still: regular
+    assert np.median(exponent[:6, :6]) > 0.8  # both arms started high: chaotic
+    # (θ1, θ2) → (−θ1, −θ2) mirrors the motion, so the map is point-symmetric.
+    assert np.mean(np.isclose(exponent, exponent[::-1, ::-1], atol=0.15)) > 0.9
+    assert lmap.image.shape == (40, 40, 3) and lmap.image.dtype == np.uint8
+    assert "regular" in lmap.describe(0.5, 0.5) and "chaotic" in lmap.describe(0.05, 0.05)
