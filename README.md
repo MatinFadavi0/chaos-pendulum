@@ -4,6 +4,8 @@
 
 A real-time double pendulum that shows chaos theory, and measures it.
 
+![500 pendulums a millionth of a radian apart fly apart, while a graph measures how fast](docs/butterfly.gif)
+
 - **Single**: one pendulum with a glowing trail. Grab a bob and fling it. A **phase-space plot**
   (Poincaré section) fills in beside it: calm swings trace neat closed curves, wild ones spray
   dots everywhere, so you can see order turn into chaos. A faint **ghost** pendulum starts a
