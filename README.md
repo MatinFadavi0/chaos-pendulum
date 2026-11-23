@@ -13,8 +13,9 @@ A real-time double pendulum that shows chaos theory, and measures it.
   **Lyapunov exponent**.
 - **Chain**: a real chain of 2 to 12 linked pendulums (full Lagrangian mechanics), far wilder
   than two.
-- **Chaos map**: a fractal of how long each starting position takes to flip over. Click a pixel
-  to launch that pendulum.
+- **Chaos map**: a fractal of how long each starting position takes to flip over. Press `L` for
+  the **Lyapunov map** instead: how chaotic each start is, a dark island of order in a bright
+  sea of chaos. Click a pixel to launch that pendulum.
 
 ## Run
 
@@ -24,6 +25,7 @@ uv run python -m chaos_pendulum                       # single pendulum
 uv run python -m chaos_pendulum --mode butterfly
 uv run python -m chaos_pendulum --mode chain --links 8
 uv run python -m chaos_pendulum --mode map
+uv run python -m chaos_pendulum --mode lyapunov
 uv run pytest
 ```
 
@@ -39,6 +41,7 @@ Needs [uv](https://docs.astral.sh/uv/); it fetches Python 3.12, NumPy and pygame
 | `B` / `N` / `M` / `1` | Butterfly / chain / chaos map / single |
 | `[` / `]` | Fewer / more links (chain) |
 | `P` / `C` | Show plots / clear the phase-space dots |
+| `L` | Flip-time map / Lyapunov map (map mode) |
 | `O` | Ghost pendulum on / off |
 | `G` / `T` / `H` | Gravity preset / trail / HUD |
 | `S` / `Esc` | Screenshot / quit |
