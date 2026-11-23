@@ -176,3 +176,16 @@ def test_butterfly_measures_how_fast_the_swarm_spreads(app):
     run(app, 1 / 60)
     assert len(os.listdir(app.cfg.screenshot_dir)) == 1
 
+
+def test_chain_mode(app):
+    app.post(Action.TOGGLE_CHAIN)
+    run(app, 1 / 60)
+    assert app.mode is Mode.CHAIN and app.chain.links == 5
+    app.post(Action.MORE_LINKS)
+    app.post(Action.MORE_LINKS)
+    run(app, 2.0)
+    assert app.chain.links == 7 and len(app.chain_trail.points) > 100
+    assert abs(app.chain.energy() - app.chain_energy0) / app.chain.energy_scale() < 1e-4
+    app.post(Action.TOGGLE_CHAIN)
+    run(app, 1 / 60)
+    assert app.mode is Mode.SINGLE

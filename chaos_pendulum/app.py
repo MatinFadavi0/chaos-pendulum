@@ -22,7 +22,8 @@ from typing import Iterable
 import numpy as np
 import pygame
 
-from chaos_pendulum import analysis, physics, render
+from chaos_pendulum import analysis, config, physics, render
+from chaos_pendulum.chain import Chain
 from chaos_pendulum.chaos_map import ChaosMap, save_png
 from chaos_pendulum.config import GRAVITY_PRESETS, HUD_COLOR, HUD_DIM_COLOR, SPEED_PRESETS, Config
 from chaos_pendulum.events import Action, Event, EventQueue, Grab, InputSource, Move, Release, SpawnButterfly
@@ -32,6 +33,7 @@ class Mode(Enum):
     SINGLE = auto()
     BUTTERFLY = auto()
     MAP = auto()
+    CHAIN = auto()
 
 
 class PygameInput:
@@ -58,6 +60,9 @@ class PygameInput:
         (pygame.K_1, pygame.KSCAN_1, Action.SINGLE),
         (pygame.K_p, pygame.KSCAN_P, Action.TOGGLE_PLOTS),
         (pygame.K_c, pygame.KSCAN_C, Action.CLEAR_PLOT),
+        (pygame.K_n, pygame.KSCAN_N, Action.TOGGLE_CHAIN),
+        (pygame.K_RIGHTBRACKET, pygame.KSCAN_RIGHTBRACKET, Action.MORE_LINKS),
+        (pygame.K_LEFTBRACKET, pygame.KSCAN_LEFTBRACKET, Action.FEWER_LINKS),
         (pygame.K_ESCAPE, pygame.KSCAN_ESCAPE, Action.QUIT),
     )
     KEYS = {key: action for key, _, action in BINDINGS}
@@ -142,6 +147,13 @@ class App:
         self.probe: np.ndarray | None = None  # the current run, simulated ahead to fill in the section
         self.probe_dots = 0
 
+        # Chain mode: N pendulums hanging from each other.
+        self.chain: Chain | None = None
+        self.chain_links = 5
+        self.chain_trail = render.Trail(self.cfg.trail_seconds, self.cfg.dt)
+        self.chain_energy0 = 0.0
+        self.mode_before_chain = Mode.SINGLE
+
         self.wall_time = 0.0  # real seconds since start
         self.anim_time = 0.0  # simulated seconds, also advances while dragging
         self.accumulator = 0.0
@@ -215,6 +227,19 @@ class App:
                     self._start_map()
             case Action.TOGGLE_PLOTS:
                 self.show_plots = not self.show_plots
+            case Action.TOGGLE_CHAIN:
+                if self.mode is Mode.CHAIN:
+                    self.mode = self.mode_before_chain
+                else:
+                    self.drag = None
+                    self.mode_before_chain = self.mode
+                    self.mode = Mode.CHAIN
+                    if self.chain is None:
+                        self._start_chain()
+            case Action.MORE_LINKS | Action.FEWER_LINKS if self.mode is Mode.CHAIN:
+                step = 1 if event is Action.MORE_LINKS else -1
+                self.chain_links = int(np.clip(self.chain_links + step, 2, self.MAX_LINKS))
+                self._start_chain()
             case Action.CLEAR_PLOT:
                 self.section.clear()
                 self._new_run()
@@ -289,6 +314,8 @@ class App:
             self._set_single(physics.make_state(*self._random_angles()))
         elif self.mode is Mode.BUTTERFLY:
             self._spawn_butterfly(self.n)
+        elif self.mode is Mode.CHAIN:
+            self._start_chain()
         else:
             self._start_map()
 
@@ -316,6 +343,8 @@ class App:
 
     def _grab(self, x: float, y: float) -> None:
         sx, sy = self._to_pixels(x, y)
+        if self.mode is Mode.CHAIN:
+            return
         if self.mode is Mode.MAP:
             rect = render.map_rect(self.screen.get_size())
             if rect.collidepoint(sx, sy):
@@ -383,6 +412,9 @@ class App:
         if self.mode is Mode.MAP:
             self._update_map()
             return
+        if self.mode is Mode.CHAIN:
+            self._update_chain(frame_dt)
+            return
         if self.paused and self.drag is None:
             return
 
@@ -447,6 +479,8 @@ class App:
         screen.blit(self.background, (0, 0))
         if self.mode is Mode.MAP:
             self.map_renderer.draw(screen, self.chaos_map, self.font, self._map_status())
+        elif self.mode is Mode.CHAIN:
+            self._draw_chain()
         else:
             state = self.render_state()
             grabbed = self.drag.bob if self.drag else None
@@ -478,11 +512,16 @@ class App:
         fps = self.clock.get_fps()
         speed = SPEED_PRESETS[self.speed_index]
         g_name = GRAVITY_PRESETS[self.gravity_index][0] if self.gravity_index >= 0 else "custom"
+        dt = self._chain_dt() if self.mode is Mode.CHAIN else self.cfg.dt
+        count = {Mode.MAP: "", Mode.CHAIN: f"   {self.chain_links} links"}.get(self.mode, f"   N = {self.n}")
         lines = [
-            (f"FPS {fps:5.1f}   {self.mode.name.lower()}" + (f"   N = {self.n}" if self.mode is not Mode.MAP else ""), HUD_COLOR),
-            (f"speed ×{speed:g}   g = {self.params.g:g} m/s² ({g_name})   dt = 1/{round(1 / self.cfg.dt)} s", HUD_COLOR),
+            (f"FPS {fps:5.1f}   {self.mode.name.lower()}{count}", HUD_COLOR),
+            (f"speed ×{speed:g}   g = {self.params.g:g} m/s² ({g_name})   dt = 1/{round(1 / dt)} s", HUD_COLOR),
         ]
-        if self.mode is not Mode.MAP:
+        if self.mode is Mode.CHAIN:
+            drift = (self.chain.energy() - self.chain_energy0) / self.chain.energy_scale()
+            lines.append((f"energy {self.chain.energy():+9.4f} J   drift {abs(drift) * 100:.5f} %", HUD_COLOR))
+        elif self.mode is not Mode.MAP:
             energies = physics.energy(self.state, self.params)
             text = f"energy {energies[self.ref]:+9.4f} J"
             if self.drag is None:  # drift is meaningless while a hand is adding energy
@@ -498,10 +537,12 @@ class App:
         w, h = self.screen.get_size()
         if self.mode is Mode.MAP:
             help_text = "click map: launch that pendulum   M back   R recompute   G gravity   S screenshot   H hud   Esc quit"
+        elif self.mode is Mode.CHAIN:
+            help_text = "[ ] links   N back   Space pause   R restart   T trail   +/- speed   G gravity   S screenshot   H hud   Esc quit"
         else:
             help_text = (
                 "drag bobs   Space pause   R reset   T trail   +/- speed   G gravity   "
-                "B butterfly   M map   P plots   C clear   S shot   H hud   Esc quit"
+                "B butterfly   M map   N chain   P plots   C clear   H hud   Esc quit"
             )
         render.blit_text(self.screen, self.font, help_text, (w / 2, h - 12), HUD_DIM_COLOR, anchor="midbottom")
 
@@ -560,6 +601,68 @@ class App:
             rect = pygame.Rect(w - 392, 12, 380, 340)
             omega_max = 4.0 * math.sqrt(self.params.g / self.params.L2)
             self.section.draw(self.screen, self.font, rect, omega_max)
+
+    # ------------------------------------------------------------------ chain
+
+    MAX_LINKS = 12
+
+    def _chain_dt(self) -> float:
+        """Longer chains move faster at the tip: a smaller step keeps energy conserved."""
+        return 1.0 / (120.0 * self.chain_links)
+
+    def _start_chain(self) -> None:
+        """A fresh chain, flung out sideways so it has plenty of energy to tangle itself up."""
+        self.chain = Chain(self.chain_links, self.params.L1 + self.params.L2, self.params.g)
+        angles = self.rng.uniform(1.6, 2.6) + np.cumsum(self.rng.normal(0.0, 0.25, self.chain_links))
+        self.chain.state[0] = angles
+        self.chain_prev = self.chain.state.copy()
+        self.chain_accumulator = 0.0
+        self.chain_energy0 = self.chain.energy()
+        self.chain_trail.clear()
+
+    def _update_chain(self, frame_dt: float) -> None:
+        chain = self.chain
+        if chain.g != self.params.g:  # gravity preset changed
+            chain.g = self.params.g
+            self.chain_energy0 = chain.energy()
+        if self.paused:
+            return
+        speed = SPEED_PRESETS[self.speed_index]
+        self.anim_time += frame_dt * speed
+        dt = self._chain_dt()
+        self.chain_accumulator += frame_dt * speed
+        steps = min(int(self.chain_accumulator / dt), 8 * self.cfg.max_substeps_per_frame)
+        self.chain_accumulator = min(self.chain_accumulator - steps * dt, dt)
+        every = max(1, round(self.cfg.dt / dt))  # trail points at the usual rate
+        for k in range(steps):
+            self.chain_prev = chain.state
+            chain.step(dt)
+            if self.show_trail and (k + 1) % every == 0:
+                x, y = chain.joints()
+                vx = np.sum(chain.l * chain.state[1] * np.cos(chain.state[0]))
+                vy = np.sum(chain.l * chain.state[1] * np.sin(chain.state[0]))
+                self.chain_trail.push(float(x[-1]), float(y[-1]), math.hypot(vx, vy), self.anim_time - (steps - 1 - k) * dt)
+
+    def _draw_chain(self) -> None:
+        chain = self.chain
+        state = self.chain_prev + (chain.state - self.chain_prev) * (self.chain_accumulator / self._chain_dt())
+        x, y = chain.joints(state)
+        theta, omega = state
+        speed = math.hypot(np.sum(chain.l * omega * np.cos(theta)), np.sum(chain.l * omega * np.sin(theta)))
+        if self.show_trail:
+            self.chain_trail.draw(self.screen, self.view, self.params, self.anim_time, head=(float(x[-1]), float(y[-1]), speed))
+        points = [self.view.pivot] + [self.view.to_screen(px, py) for px, py in zip(x, y)]
+        rod = max(2, round(self.view.bob_radius / (2 + chain.links / 4)))
+        pygame.draw.aalines(self.screen, config.ROD_COLOR, False, points)
+        for a, b in zip(points, points[1:]):
+            pygame.draw.line(self.screen, config.ROD_COLOR, a, b, rod)
+        pygame.draw.aacircle(self.screen, config.PIVOT_COLOR, points[0], max(3.0, self.view.bob_radius * 0.45))
+        radius = max(3.0, self.view.bob_radius * min(1.0, 3.0 / chain.links) ** 0.5)
+        for point in points[1:-1]:
+            pygame.draw.aacircle(self.screen, config.BOB1_COLOR, point, radius * 0.8)
+        tip = tuple(int(c) for c in render.hsv_to_rgb(render.speed_hue(speed, self.params), 0.75, 1.0) * 255)
+        pygame.draw.aacircle(self.screen, tip, points[-1], radius)
+        pygame.draw.aacircle(self.screen, (255, 255, 255), points[-1], radius * 0.45)
 
     def _map_status(self) -> list[str]:
         cmap = self.chaos_map

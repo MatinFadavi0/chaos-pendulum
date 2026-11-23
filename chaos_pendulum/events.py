@@ -60,6 +60,9 @@ class Action(Enum):
     SINGLE = auto()
     TOGGLE_PLOTS = auto()
     CLEAR_PLOT = auto()
+    TOGGLE_CHAIN = auto()
+    MORE_LINKS = auto()
+    FEWER_LINKS = auto()
     QUIT = auto()
 
 
