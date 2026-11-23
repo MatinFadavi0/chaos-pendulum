@@ -483,7 +483,7 @@ class App:
         if cmap.done:
             self.map_elapsed = time.perf_counter() - self.map_started
             stamp = time.strftime("%Y%m%d_%H%M%S")
-            path = Path(self.cfg.screenshot_dir) / f"chaos_map_{cmap.width}x{cmap.height}_{stamp}.png"
+            path = Path(self.cfg.screenshot_dir) / f"{cmap.name.replace(' ', '_')}_{cmap.width}x{cmap.height}_{stamp}.png"
             self.map_saved_to = save_png(cmap.image, path)
             self._show_toast(f"saved {self.map_saved_to}")
 
@@ -707,29 +707,18 @@ class App:
         cmap = self.chaos_map
         w, h = cmap.width, cmap.height
         if cmap.done:
-            head = f"chaos map {w}×{h} done in {self.map_elapsed:.1f} s"
+            head = f"{cmap.name} {w}×{h} done in {self.map_elapsed:.1f} s"
             if self.map_saved_to:
                 head += f" · saved {self.map_saved_to}"
         else:
-            head = f"chaos map {w}×{h} · t = {cmap.time:4.1f} / {cmap.t_max:g} s · {cmap.active:,} pixels still swinging"
+            head = f"{cmap.name} {w}×{h} · {cmap.progress_text()}"
         lines = [head]
 
         if self.pointer is not None:
             rect = render.map_rect(self.screen.get_size())
             sx, sy = self._to_pixels(*self.pointer)
             if rect.collidepoint(sx, sy):
-                u, v = (sx - rect.left) / rect.width, (sy - rect.top) / rect.height
-                theta1, theta2 = cmap.angles_at(u, v)
-                col = min(int(u * w), w - 1)
-                row = min(int(v * h), h - 1)
-                t = cmap.flip_time[row * w + col]
-                if np.isfinite(t):
-                    outcome = f"flips after {t:.2f} s"
-                elif physics.energy(physics.make_state(theta1, theta2), self.params) < physics.flip_energy_threshold(self.params):
-                    outcome = "can never flip (not enough energy)"
-                else:
-                    outcome = "no flip yet" if not cmap.done else f"no flip within {cmap.t_max:g} s"
-                lines.append(f"θ₁ = {theta1:+.3f}  θ₂ = {theta2:+.3f}  →  {outcome}")
+                lines.append(cmap.describe((sx - rect.left) / rect.width, (sy - rect.top) / rect.height))
         return lines
 
     # ------------------------------------------------------------------ misc

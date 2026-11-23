@@ -9,7 +9,7 @@ import numpy as np
 import pygame
 
 from chaos_pendulum import config, physics
-from chaos_pendulum.chaos_map import ChaosMap, flip_time_colors
+from chaos_pendulum.chaos_map import ChaosMap
 from chaos_pendulum.physics import Params
 
 
@@ -294,18 +294,14 @@ class MapRenderer:
         blit_text(surface, font, "θ₁", (rect.centerx, rect.bottom + 26), text, anchor="midtop")
         blit_text(surface, font, "θ₂", (rect.left - 36, rect.centery), text, anchor="midright")
 
-        # Colour legend: flip time, log scale.
+        # Colour legend.
         bar = pygame.Rect(rect.right + 30, rect.top, 14, rect.height)
-        s = np.linspace(0.0, 1.0, bar.height)
-        unit = cmap.time_unit
-        times = unit * np.expm1(s * np.log1p(cmap.t_max / unit))
-        column = flip_time_colors(times, cmap.t_max, unit)
+        column, ticks = cmap.legend(bar.height)
         legend = pygame.surfarray.make_surface(np.repeat(column[None, :, :], bar.width, axis=0))
         surface.blit(legend, bar)
-        for frac in (0.0, 0.5, 1.0):
-            t = unit * math.expm1(frac * math.log1p(cmap.t_max / unit))
-            blit_text(surface, font, f"{t:.3g} s", (bar.right + 6, bar.top + frac * (bar.height - 1)), dim, anchor="midleft")
-        blit_text(surface, font, "flip time", (bar.centerx, bar.top - 8), dim, anchor="midbottom")
+        for frac, label in ticks:
+            blit_text(surface, font, label, (bar.right + 6, bar.top + frac * (bar.height - 1)), dim, anchor="midleft")
+        blit_text(surface, font, cmap.legend_title, (bar.centerx, bar.top - 8), dim, anchor="midbottom")
 
         # Progress bar and status lines.
         prog = pygame.Rect(rect.left, rect.bottom + 52, rect.width, 5)

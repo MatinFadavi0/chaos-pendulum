@@ -14,6 +14,7 @@ Run standalone for high-resolution renders::
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
@@ -90,6 +91,37 @@ class ChaosMap:
     def angles_at(self, u: float, v: float) -> tuple[float, float]:
         """Starting angles at normalized image position ``(u, v)`` (0..1, top-left origin)."""
         return (-np.pi + 2.0 * np.pi * u, np.pi - 2.0 * np.pi * v)
+
+    # What the app shows next to the map.
+    name = "chaos map"
+    legend_title = "flip time"
+
+    def legend(self, n: int) -> tuple[np.ndarray, list[tuple[float, str]]]:
+        """Colours for a legend bar ``n`` pixels tall, top first, and ``(fraction down, label)`` ticks."""
+        unit = self.time_unit
+
+        def time_at(s):  # log scale, fast flips at the top
+            return unit * np.expm1(s * np.log1p(self.t_max / unit))
+
+        ticks = [(s, f"{float(time_at(s)):.3g} s") for s in (0.0, 0.5, 1.0)]
+        return flip_time_colors(time_at(np.linspace(0.0, 1.0, n)), self.t_max, self.time_unit), ticks
+
+    def progress_text(self) -> str:
+        return f"t = {self.time:4.1f} / {self.t_max:g} s · {self.active:,} pixels still swinging"
+
+    def describe(self, u: float, v: float) -> str:
+        """The starting angles at image position ``(u, v)`` and what became of them."""
+        theta1, theta2 = self.angles_at(u, v)
+        col = min(int(u * self.width), self.width - 1)
+        row = min(int(v * self.height), self.height - 1)
+        t = self.flip_time[row * self.width + col]
+        if np.isfinite(t):
+            outcome = f"flips after {t:.2f} s"
+        elif physics.energy(physics.make_state(theta1, theta2), self.params) < physics.flip_energy_threshold(self.params):
+            outcome = "can never flip (not enough energy)"
+        else:
+            outcome = "no flip yet" if not self.done else f"no flip within {self.t_max:g} s"
+        return f"θ₁ = {theta1:+.3f}  θ₂ = {theta2:+.3f}  →  {outcome}"
 
     @property
     def time(self) -> float:
