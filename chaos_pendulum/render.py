@@ -141,6 +141,17 @@ def draw_pendulum(
         pygame.draw.aacircle(surface, (255, 255, 255), center, radius + 6, 2)
 
 
+def draw_ghost(surface: pygame.Surface, view: View, state: np.ndarray, params: Params) -> None:
+    """A faint outline of a pendulum (state of shape ``(4,)``): the ghost in single mode."""
+    x1, y1, x2, y2 = physics.positions(state, params)
+    p0, p1, p2 = view.pivot, view.to_screen(x1, y1), view.to_screen(x2, y2)
+    color = (90, 100, 150)
+    pygame.draw.aaline(surface, color, p0, p1, 2)
+    pygame.draw.aaline(surface, color, p1, p2, 2)
+    pygame.draw.aacircle(surface, color, p1, view.bob_radius * params.m1 ** (1 / 3), 2)
+    pygame.draw.aacircle(surface, (150, 165, 255), p2, view.bob_radius * params.m2 ** (1 / 3), 2)
+
+
 class SwarmRenderer:
     """Additive rasterizer for many pendulums at once, done in NumPy.
 

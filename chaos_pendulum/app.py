@@ -60,6 +60,7 @@ class PygameInput:
         (pygame.K_1, pygame.KSCAN_1, Action.SINGLE),
         (pygame.K_p, pygame.KSCAN_P, Action.TOGGLE_PLOTS),
         (pygame.K_c, pygame.KSCAN_C, Action.CLEAR_PLOT),
+        (pygame.K_o, pygame.KSCAN_O, Action.TOGGLE_GHOST),
         (pygame.K_n, pygame.KSCAN_N, Action.TOGGLE_CHAIN),
         (pygame.K_RIGHTBRACKET, pygame.KSCAN_RIGHTBRACKET, Action.MORE_LINKS),
         (pygame.K_LEFTBRACKET, pygame.KSCAN_LEFTBRACKET, Action.FEWER_LINKS),
@@ -147,6 +148,13 @@ class App:
         self.probe: np.ndarray | None = None  # the current run, simulated ahead to fill in the section
         self.probe_dots = 0
 
+        # Ghost: a second pendulum one millionth of a radian away, to show prediction failing.
+        self.show_ghost = True
+        self.ghost: np.ndarray | None = None
+        self.ghost_prev: np.ndarray | None = None
+        self.ghost_t0 = 0.0
+        self.ghost_split: float | None = None  # seconds until the two tips were visibly apart
+
         # Chain mode: N pendulums hanging from each other.
         self.chain: Chain | None = None
         self.chain_links = 5
@@ -227,6 +235,8 @@ class App:
                     self._start_map()
             case Action.TOGGLE_PLOTS:
                 self.show_plots = not self.show_plots
+            case Action.TOGGLE_GHOST:
+                self.show_ghost = not self.show_ghost
             case Action.TOGGLE_CHAIN:
                 if self.mode is Mode.CHAIN:
                     self.mode = self.mode_before_chain
@@ -442,8 +452,13 @@ class App:
             self.state = physics.rk4_step(self.state, dt, self.params)
             if record_trail:
                 self._push_trail(self.state, self.anim_time - (steps - 1 - k) * dt)
+            if self.mode is Mode.SINGLE and self.ghost is not None:
+                self.ghost_prev = self.ghost
+                self.ghost = physics.rk4_step(self.ghost, dt, self.params)
         if self.mode is Mode.SINGLE:
             self._probe_section()
+            if self.ghost is not None and self.ghost_split is None and self._ghost_gap() > self.GHOST_SPLIT:
+                self.ghost_split = self.anim_time - self.ghost_t0
         if self.mode is Mode.BUTTERFLY:
             self._measure_spread()
 
@@ -493,6 +508,9 @@ class App:
                 if self.show_trail:
                     _, _, x2, y2 = physics.positions(s, self.params)
                     self.trail.draw(screen, self.view, self.params, self.anim_time, head=(float(x2), float(y2), speed))
+                if self.show_ghost and self.ghost is not None and self.drag is None:
+                    alpha = self.accumulator / self.cfg.dt
+                    render.draw_ghost(screen, self.view, self.ghost_prev + (self.ghost - self.ghost_prev) * alpha, self.params)
                 render.draw_pendulum(screen, self.view, s, self.params, tip_color, grabbed)
             else:
                 self.swarm.draw(screen, self.view, state, self.params, self.colors)
@@ -529,6 +547,8 @@ class App:
                 label = "drift" if self.n == 1 else "max drift"
                 text += f"   {label} {float(np.max(np.abs(drift))) * 100:.5f} %"
             lines.append((text, HUD_COLOR))
+        if self.mode is Mode.SINGLE and self.show_ghost and self.ghost is not None and self.drag is None:
+            lines.append((self._ghost_status(), (150, 165, 255)))
         flags = [name for name, on in (("PAUSED", self.paused), ("DRAGGING", self.drag is not None)) if on]
         if flags:
             lines.append(("  ".join(flags), (255, 200, 120)))
@@ -542,7 +562,7 @@ class App:
         else:
             help_text = (
                 "drag bobs   Space pause   R reset   T trail   +/- speed   G gravity   "
-                "B butterfly   M map   N chain   P plots   C clear   H hud   Esc quit"
+                "B butterfly   M map   N chain   O ghost   P plots   H hud   Esc quit"
             )
         render.blit_text(self.screen, self.font, help_text, (w / 2, h - 12), HUD_DIM_COLOR, anchor="midbottom")
 
@@ -563,6 +583,25 @@ class App:
         self.spread_window = self.SPREAD_SECONDS
         self.probe = self.state[:, 0].copy() if hasattr(self, "state") else None
         self.probe_dots = 0
+        if hasattr(self, "state"):
+            self.ghost = self.state[:, 0] + np.array([self.GHOST_OFFSET, 0.0, 0.0, 0.0])
+            self.ghost_prev = self.ghost.copy()
+            self.ghost_t0 = self.anim_time
+            self.ghost_split = None
+
+    GHOST_OFFSET = 1e-6  # rad: how far the ghost's inner arm starts from the real one
+    GHOST_SPLIT = 0.05  # m: tips this far apart count as visibly split
+
+    def _ghost_gap(self) -> float:
+        """Distance between the real tip and the ghost's, in metres."""
+        _, _, x2, y2 = physics.positions(self.state[:, 0], self.params)
+        _, _, gx, gy = physics.positions(self.ghost, self.params)
+        return math.hypot(float(x2 - gx), float(y2 - gy))
+
+    def _ghost_status(self) -> str:
+        if self.ghost_split is None:
+            return f"ghost: started 0.000001 rad away · still together after {self.anim_time - self.ghost_t0:.1f} s"
+        return f"ghost: started 0.000001 rad away · split after {self.ghost_split:.1f} s · now {self._ghost_gap():.2f} m apart"
 
     def _probe_section(self) -> None:
         """Run the current pendulum's future fast, off screen, collecting its section dots.

@@ -189,3 +189,17 @@ def test_chain_mode(app):
     app.post(Action.TOGGLE_CHAIN)
     run(app, 1 / 60)
     assert app.mode is Mode.SINGLE
+
+
+def test_ghost_starts_a_millionth_away_and_splits_off(app):
+    app._set_single(physics.make_state(2.0, 2.6))
+    assert app.ghost[0] - app.state[0, 0] == pytest.approx(1e-6)
+    run(app, 1.0)
+    assert app.ghost_split is None and app._ghost_gap() < 1e-3  # together at first
+    run(app, 14.0)
+    assert app.ghost_split is not None and 1.0 < app.ghost_split < 15.0  # then apart: chaos
+    assert "split after" in app._ghost_status()
+
+    app._set_single(physics.make_state(0.3, 0.4))  # calm motion: the ghost never leaves
+    run(app, 10.0)
+    assert app.ghost_split is None and app._ghost_gap() < 1e-3
